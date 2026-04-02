@@ -30,10 +30,10 @@
 mod channel;
 mod http;
 mod manager;
+mod matrix;
 pub mod relay;
 mod repl;
 mod signal;
-mod matrix;
 pub mod wasm;
 pub mod web;
 mod webhook_server;
@@ -45,8 +45,8 @@ pub use channel::{
 };
 pub use http::{HttpChannel, HttpChannelState};
 pub use manager::ChannelManager;
+pub use matrix::MatrixChannel;
 pub use repl::ReplChannel;
 pub use signal::SignalChannel;
-pub use matrix::MatrixChannel;
 pub use web::GatewayChannel;
 pub use webhook_server::{WebhookServer, WebhookServerConfig};

@@ -497,6 +497,13 @@ impl Agent {
 
     /// Run the agent main loop.
     pub async fn run(self) -> Result<(), Error> {
+        // Seed the thread map from persisted conversations so that channel-native
+        // room/chat IDs (e.g. Matrix room IDs, Telegram chat IDs) survive restarts
+        // and route back to the correct existing conversation.
+        if let Some(db) = self.deps.store.as_ref() {
+            self.session_manager.seed_from_db(db).await;
+        }
+
         // Bootstrap greeting is now handled by chat_threads_handler in server.rs
         // when the assistant conversation is first created with zero messages.
 
