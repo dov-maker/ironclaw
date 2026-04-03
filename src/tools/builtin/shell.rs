@@ -796,11 +796,27 @@ impl ShellTool {
             )));
         }
 
-        // Determine working directory
-        let cwd = workdir
-            .map(PathBuf::from)
-            .or_else(|| self.working_dir.clone())
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        // Determine working directory, falling back if the requested path
+        // no longer exists (e.g. deleted temp dir, stale routine config).
+        let cwd = {
+            let requested = workdir
+                .map(PathBuf::from)
+                .or_else(|| self.working_dir.clone());
+
+            match requested {
+                Some(ref dir) if dir.exists() => dir.clone(),
+                Some(ref dir) => {
+                    let fallback = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                    tracing::warn!(
+                        requested = %dir.display(),
+                        fallback = %fallback.display(),
+                        "requested working directory does not exist, falling back"
+                    );
+                    fallback
+                }
+                None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            }
+        };
 
         // Determine timeout
         let timeout_duration = timeout.map(Duration::from_secs).unwrap_or(self.timeout);
@@ -1508,5 +1524,29 @@ mod tests {
         assert_eq!(r2, RiskLevel::High); // safety: test code
         let r3 = classify_command_risk("DROP table users;");
         assert_eq!(r3, RiskLevel::High); // safety: test code
+    }
+
+    #[tokio::test]
+    async fn test_nonexistent_workdir_falls_back() {
+        let tool = ShellTool::new();
+        let ctx = JobContext::default();
+
+        // Use a workdir that definitely does not exist
+        let result = tool
+            .execute(
+                serde_json::json!({
+                    "command": "pwd",
+                    "workdir": "/tmp/ironclaw_nonexistent_dir_test_42"
+                }),
+                &ctx,
+            )
+            .await
+            .expect("should succeed with fallback workdir");
+
+        let output = result.result.get("output").unwrap().as_str().unwrap();
+        // The output should be a valid directory (the fallback), not the
+        // nonexistent one.
+        assert!(!output.contains("ironclaw_nonexistent_dir_test_42"));
+        assert_eq!(result.result.get("exit_code").unwrap().as_i64().unwrap(), 0);
     }
 }
