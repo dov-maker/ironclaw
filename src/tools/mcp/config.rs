@@ -165,20 +165,22 @@ impl McpServerConfig {
             });
         }
 
-        // Allowlist: alphanumeric, dash, underscore, dot.
+        // Allowlist: alphanumeric, dash, underscore.
         // Rejects shell metacharacters (;|&`$), path separators (/\),
-        // null bytes, spaces, and other dangerous characters that could
-        // cause injection when names are interpolated into secret keys,
-        // tool name prefixes, or provider tags.
+        // dots (LLM providers require tool names match ^[a-zA-Z0-9_-]+$
+        // and server names are used as tool name prefixes), null bytes,
+        // spaces, and other dangerous characters that could cause injection
+        // when names are interpolated into secret keys, tool name prefixes,
+        // or provider tags.
         if !self
             .name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err(ConfigError::InvalidConfig {
                 reason: format!(
                     "Server name '{}' contains invalid characters \
-                     (only alphanumeric, dash, underscore, dot are allowed)",
+                     (only alphanumeric, dash, underscore are allowed)",
                     self.name
                 ),
             });
@@ -564,14 +566,23 @@ pub async fn load_mcp_servers_from(path: impl AsRef<Path>) -> Result<McpServersF
     let content = fs::read_to_string(path).await?;
     let config: McpServersFile = serde_json::from_str(&content)?;
 
-    // Validate every server on load so corrupted configs are caught early
+    // Validate every server on load. Invalid entries are skipped with a
+    // warning instead of failing the entire config — this prevents legacy
+    // names (e.g. "My Server") from disabling all MCP integrations after
+    // an upgrade that tightened validation.
+    let mut valid = McpServersFile::default();
     for server in &config.servers {
-        server.validate().map_err(|e| ConfigError::InvalidConfig {
-            reason: format!("Server '{}': {}", server.name, e),
-        })?;
+        if let Err(e) = server.validate() {
+            tracing::warn!(
+                server_name = %server.name,
+                "Skipping MCP server with invalid config: {e}"
+            );
+            continue;
+        }
+        valid.servers.push(server.clone());
     }
 
-    Ok(config)
+    Ok(valid)
 }
 
 /// Save MCP server configurations to the default location.
@@ -652,13 +663,21 @@ pub async fn load_mcp_servers_from_db(
     match store.get_setting(user_id, "mcp_servers").await {
         Ok(Some(value)) => {
             let config: McpServersFile = serde_json::from_value(value)?;
-            // Validate every server on load so corrupted DB configs are caught early
+            // Validate every server on load. Invalid entries are skipped
+            // with a warning to avoid breaking all MCP integrations when
+            // legacy names don't pass tightened validation.
+            let mut valid = McpServersFile::default();
             for server in &config.servers {
-                server.validate().map_err(|e| ConfigError::InvalidConfig {
-                    reason: format!("Server '{}': {}", server.name, e),
-                })?;
+                if let Err(e) = server.validate() {
+                    tracing::warn!(
+                        server_name = %server.name,
+                        "Skipping MCP server with invalid DB config: {e}"
+                    );
+                    continue;
+                }
+                valid.servers.push(server.clone());
             }
-            Ok(config)
+            Ok(valid)
         }
         Ok(None) => {
             // No entry in DB, fall back to disk
@@ -910,31 +929,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_load_rejects_corrupted_headers() {
+    async fn test_load_skips_corrupted_headers() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("mcp-servers.json");
 
         // Write a config with an invalid header name directly to disk,
         // bypassing the add_mcp_server() validation path.
         let corrupted = serde_json::json!({
-            "servers": [{
-                "name": "bad-server",
-                "url": "https://mcp.example.com",
-                "enabled": true,
-                "headers": { "X Bad": "value" }
-            }]
+            "servers": [
+                {
+                    "name": "bad-server",
+                    "url": "https://mcp.example.com",
+                    "enabled": true,
+                    "headers": { "X Bad": "value" }
+                },
+                {
+                    "name": "good-server",
+                    "url": "https://mcp.good.com",
+                    "enabled": true,
+                    "headers": {}
+                }
+            ]
         });
         tokio::fs::write(&path, corrupted.to_string())
             .await
             .unwrap();
 
-        let result = load_mcp_servers_from(&path).await;
-        assert!(result.is_err(), "Load should reject corrupted headers");
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("bad-server"),
-            "Error should name the offending server, got: {err}"
-        );
+        // Invalid entries are skipped, valid ones are kept
+        let result = load_mcp_servers_from(&path).await.unwrap();
+        assert_eq!(result.servers.len(), 1);
+        assert_eq!(result.servers[0].name, "good-server");
     }
 
     #[test]
@@ -1113,7 +1137,7 @@ mod tests {
     #[test]
     fn test_server_name_valid_characters_accepted() {
         // Alphanumeric, dashes, underscores, dots are all valid
-        for name in ["notion", "my-server", "my_server", "server.local", "MCP-1"] {
+        for name in ["notion", "my-server", "my_server", "MCP-1"] {
             let config = McpServerConfig::new(name, "https://mcp.example.com");
             assert!(
                 config.validate().is_ok(),
@@ -1163,28 +1187,41 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    #[test]
+    fn test_server_name_dot_rejected() {
+        // Dots are rejected because server names are used as tool name
+        // prefixes and LLM providers require ^[a-zA-Z0-9_-]+$
+        let config = McpServerConfig::new("server.local", "https://mcp.example.com");
+        assert!(config.validate().is_err());
+    }
+
     #[tokio::test]
-    async fn test_load_rejects_corrupted_server_name() {
+    async fn test_load_skips_invalid_server_name() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("mcp-servers.json");
 
-        let corrupted = serde_json::json!({
-            "servers": [{
-                "name": "bad;rm -rf /",
-                "url": "https://mcp.example.com",
-                "enabled": true,
-                "headers": {}
-            }]
+        // Mix of one invalid and one valid server
+        let mixed = serde_json::json!({
+            "servers": [
+                {
+                    "name": "bad;rm -rf /",
+                    "url": "https://mcp.example.com",
+                    "enabled": true,
+                    "headers": {}
+                },
+                {
+                    "name": "good-server",
+                    "url": "https://mcp.good.com",
+                    "enabled": true,
+                    "headers": {}
+                }
+            ]
         });
-        tokio::fs::write(&path, corrupted.to_string())
-            .await
-            .unwrap();
+        tokio::fs::write(&path, mixed.to_string()).await.unwrap();
 
-        let result = load_mcp_servers_from(&path).await;
-        assert!(
-            result.is_err(),
-            "Load should reject server with dangerous name"
-        );
+        let result = load_mcp_servers_from(&path).await.unwrap();
+        assert_eq!(result.servers.len(), 1, "Should skip invalid, keep valid");
+        assert_eq!(result.servers[0].name, "good-server");
     }
 
     #[test]
