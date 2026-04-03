@@ -138,6 +138,8 @@ Configurable via `HTTP_HOST` (default `127.0.0.1`) and `HTTP_PORT` (default `808
 
 By default the webhook server binds to loopback only. For external webhook providers, expose it intentionally via a tunnel or set `HTTP_HOST` explicitly.
 
+**`--cli-only` mode:** When the `--cli-only` flag is set, all non-CLI ingress listeners are suppressed — no webhook server, WASM channel endpoints, HTTP channel, Signal channel, gateway channel, managed tunnel, or sandbox orchestrator API will start.
+
 **Reference:** `src/config/channels.rs` — `http_host` default (`"127.0.0.1"`), `http_port` default (`8080`)
 
 ### Authentication
