@@ -804,13 +804,13 @@ impl ShellTool {
                 .or_else(|| self.working_dir.clone());
 
             match requested {
-                Some(ref dir) if dir.exists() => dir.clone(),
-                Some(ref dir) => {
+                Some(dir) if dir.is_dir() => dir,
+                Some(dir) => {
                     let fallback = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     tracing::warn!(
                         requested = %dir.display(),
                         fallback = %fallback.display(),
-                        "requested working directory does not exist, falling back"
+                        "requested working directory does not exist or is not a directory, falling back"
                     );
                     fallback
                 }
@@ -1531,12 +1531,16 @@ mod tests {
         let tool = ShellTool::new();
         let ctx = JobContext::default();
 
-        // Use a workdir that definitely does not exist
+        // Create a temp dir then delete it to guarantee a nonexistent path
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let gone = tmp.path().to_path_buf();
+        drop(tmp); // deletes the directory
+
         let result = tool
             .execute(
                 serde_json::json!({
                     "command": "pwd",
-                    "workdir": "/tmp/ironclaw_nonexistent_dir_test_42"
+                    "workdir": gone.to_str().unwrap()
                 }),
                 &ctx,
             )
@@ -1545,8 +1549,8 @@ mod tests {
 
         let output = result.result.get("output").unwrap().as_str().unwrap();
         // The output should be a valid directory (the fallback), not the
-        // nonexistent one.
-        assert!(!output.contains("ironclaw_nonexistent_dir_test_42"));
+        // deleted one.
+        assert!(!output.contains(gone.to_str().unwrap()));
         assert_eq!(result.result.get("exit_code").unwrap().as_i64().unwrap(), 0);
     }
 }
