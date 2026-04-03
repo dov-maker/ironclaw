@@ -1,12 +1,10 @@
-//! Chat handlers: SSE events, WebSocket, threads, and shared helpers.
-//!
-//! NOTE: The primary chat handlers (chat_send_handler, chat_approval_handler,
-//! chat_auth_token_handler, chat_auth_cancel_handler, chat_history_handler)
-//! live in server.rs where routes are registered. Do NOT add duplicates here.
+//! Chat handlers: send, approval, auth, SSE events, WebSocket, history, and shared helpers.
 
 use std::sync::Arc;
 
+use crate::channels::IncomingMessage;
 use crate::channels::web::auth::AuthenticatedUser;
+use crate::channels::web::handlers::workspaces::{WorkspaceQuery, resolve_requested_workspace_id};
 use crate::channels::web::server::GatewayState;
 use crate::channels::web::types::*;
 use crate::channels::web::util::{
@@ -21,10 +19,268 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
+pub async fn chat_send_handler(
+    State(state): State<Arc<GatewayState>>,
+    AuthenticatedUser(identity): AuthenticatedUser,
+    Query(workspace_query): Query<WorkspaceQuery>,
+    Json(req): Json<SendMessageRequest>,
+) -> Result<(StatusCode, Json<SendMessageResponse>), (StatusCode, String)> {
+    if !state.chat_rate_limiter.check(&identity.user_id) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "Rate limit exceeded. Try again shortly.".to_string(),
+        ));
+    }
+
+    let workspace_id =
+        resolve_requested_workspace_id(&state, &identity, workspace_query.workspace.as_deref())
+            .await?
+            .map(|id| id.to_string());
+    let mut msg = IncomingMessage::new("gateway", &identity.user_id, &req.content);
+    if let Some(ref workspace_id) = workspace_id {
+        msg.workspace_id = Some(workspace_id.clone());
+    }
+
+    let mut metadata = serde_json::json!({ "user_id": &identity.user_id });
+    if let Some(ref workspace_id) = workspace_id {
+        metadata["workspace_id"] = serde_json::json!(workspace_id);
+    }
+    if let Some(ref thread_id) = req.thread_id {
+        msg = msg.with_thread(thread_id);
+        metadata["thread_id"] = serde_json::json!(thread_id);
+    }
+    msg = msg.with_metadata(metadata);
+
+    let msg_id = msg.id;
+    let thread_id = msg.thread_id.clone();
+
+    // Clone sender to avoid holding RwLock read guard across send().await
+    let tx = {
+        let tx_guard = state.msg_tx.read().await;
+        tx_guard
+            .as_ref()
+            .ok_or((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Channel not started".to_string(),
+            ))?
+            .clone()
+    };
+
+    tx.send(msg).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Channel closed".to_string(),
+        )
+    })?;
+
+    tracing::debug!(
+        message_id = %msg_id,
+        thread_id = ?thread_id,
+        content_len = req.content.len(),
+        "Message queued to agent loop"
+    );
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SendMessageResponse {
+            message_id: msg_id,
+            status: "accepted",
+        }),
+    ))
+}
+
+pub async fn chat_approval_handler(
+    State(state): State<Arc<GatewayState>>,
+    AuthenticatedUser(identity): AuthenticatedUser,
+    Json(req): Json<ApprovalRequest>,
+) -> Result<(StatusCode, Json<SendMessageResponse>), (StatusCode, String)> {
+    let (approved, always) = match req.action.as_str() {
+        "approve" => (true, false),
+        "always" => (true, true),
+        "deny" => (false, false),
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unknown action: {}", other),
+            ));
+        }
+    };
+
+    let request_id = Uuid::parse_str(&req.request_id).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Invalid request_id (expected UUID)".to_string(),
+        )
+    })?;
+
+    // Build a structured ExecApproval submission as JSON, sent through the
+    // existing message pipeline so the agent loop picks it up.
+    let approval = crate::agent::submission::Submission::ExecApproval {
+        request_id,
+        approved,
+        always,
+    };
+    let content = serde_json::to_string(&approval).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to serialize approval: {}", e),
+        )
+    })?;
+
+    let mut msg = IncomingMessage::new("gateway", &identity.user_id, content);
+
+    if let Some(ref thread_id) = req.thread_id {
+        msg = msg.with_thread(thread_id);
+        if let Some(ref sm) = state.session_manager
+            && let Ok(thread_uuid) = Uuid::parse_str(thread_id)
+        {
+            let session = sm.get_or_create_session(&identity.user_id).await;
+            let sess = session.lock().await;
+            if let Some(workspace_id) = sess
+                .threads
+                .get(&thread_uuid)
+                .and_then(|thread| thread.pending_approval.as_ref())
+                .and_then(|pending| pending.workspace_id.clone())
+            {
+                msg.workspace_id = Some(workspace_id.clone());
+                msg = msg.with_metadata(serde_json::json!({
+                    "user_id": &identity.user_id,
+                    "thread_id": thread_id,
+                    "workspace_id": workspace_id,
+                }));
+            }
+        }
+    }
+
+    if msg.metadata.is_null() {
+        let mut metadata = serde_json::json!({ "user_id": &identity.user_id });
+        if let Some(ref thread_id) = req.thread_id {
+            metadata["thread_id"] = serde_json::json!(thread_id);
+        }
+        msg = msg.with_metadata(metadata);
+    }
+
+    let msg_id = msg.id;
+
+    // Clone sender to avoid holding RwLock read guard across send().await
+    let tx = {
+        let tx_guard = state.msg_tx.read().await;
+        tx_guard
+            .as_ref()
+            .ok_or((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Channel not started".to_string(),
+            ))?
+            .clone()
+    };
+
+    tx.send(msg).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Channel closed".to_string(),
+        )
+    })?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SendMessageResponse {
+            message_id: msg_id,
+            status: "accepted",
+        }),
+    ))
+}
+
+/// Submit an auth token directly to the extension manager, bypassing the message pipeline.
+///
+/// The token never touches the LLM, chat history, or SSE stream.
+pub async fn chat_auth_token_handler(
+    State(state): State<Arc<GatewayState>>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    Query(workspace_query): Query<WorkspaceQuery>,
+    Json(req): Json<AuthTokenRequest>,
+) -> Result<Json<ActionResponse>, (StatusCode, String)> {
+    let ext_mgr = state.extension_manager.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Extension manager not available".to_string(),
+    ))?;
+    let auth_workspace_id =
+        resolve_auth_event_workspace_scope(&state, &user, workspace_query.workspace.as_deref())
+            .await?;
+
+    match ext_mgr
+        .configure_token(&req.extension_name, &req.token, &user.user_id)
+        .await
+    {
+        Ok(result) => {
+            let mut resp = ActionResponse::ok(result.message.clone());
+            resp.activated = Some(result.activated);
+            resp.auth_url = result.auth_url.clone();
+            resp.verification = result.verification.clone();
+            resp.instructions = result.verification.as_ref().map(|v| v.instructions.clone());
+
+            if result.verification.is_some() {
+                state.sse.broadcast_for_user_in_workspace(
+                    &user.user_id,
+                    auth_workspace_id.as_deref(),
+                    AppEvent::AuthRequired {
+                        extension_name: req.extension_name.clone(),
+                        instructions: Some(result.message),
+                        auth_url: None,
+                        setup_url: None,
+                        thread_id: req.thread_id.clone(),
+                    },
+                );
+            } else {
+                clear_auth_mode(&state, &user.user_id).await;
+
+                state.sse.broadcast_for_user_in_workspace(
+                    &user.user_id,
+                    auth_workspace_id.as_deref(),
+                    AppEvent::AuthCompleted {
+                        extension_name: req.extension_name.clone(),
+                        success: true,
+                        message: result.message,
+                        thread_id: req.thread_id.clone(),
+                    },
+                );
+            }
+
+            Ok(Json(resp))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(e, crate::extensions::ExtensionError::ValidationFailed(_)) {
+                state.sse.broadcast_for_user_in_workspace(
+                    &user.user_id,
+                    auth_workspace_id.as_deref(),
+                    AppEvent::AuthRequired {
+                        extension_name: req.extension_name.clone(),
+                        instructions: Some(msg.clone()),
+                        auth_url: None,
+                        setup_url: None,
+                        thread_id: req.thread_id.clone(),
+                    },
+                );
+            }
+            Ok(Json(ActionResponse::fail(msg)))
+        }
+    }
+}
+
+/// Cancel an in-progress auth flow.
+pub async fn chat_auth_cancel_handler(
+    State(state): State<Arc<GatewayState>>,
+    AuthenticatedUser(identity): AuthenticatedUser,
+    Json(_req): Json<AuthCancelRequest>,
+) -> Result<Json<ActionResponse>, (StatusCode, String)> {
+    clear_auth_mode(&state, &identity.user_id).await;
+    Ok(Json(ActionResponse::ok("Auth cancelled")))
+}
+
 // ── Shared helpers used by server.rs handlers ──────────────────────────
 
 /// Clear pending auth mode on the active thread.
-pub async fn clear_auth_mode(state: &GatewayState, user_id: &str) {
+pub(crate) async fn clear_auth_mode(state: &GatewayState, user_id: &str) {
     if let Some(ref sm) = state.session_manager {
         let session = sm.get_or_create_session(user_id).await;
         let mut sess = session.lock().await;
@@ -36,16 +292,53 @@ pub async fn clear_auth_mode(state: &GatewayState, user_id: &str) {
     }
 }
 
+pub(crate) async fn active_auth_workspace_scope(
+    state: &GatewayState,
+    user_id: &str,
+) -> Option<String> {
+    let session_manager = state.session_manager.as_ref()?;
+    let session = session_manager.get_or_create_session(user_id).await;
+    let sess = session.lock().await;
+    let thread_id = sess.active_thread?;
+    sess.threads
+        .get(&thread_id)
+        .and_then(|thread| thread.pending_auth.as_ref())
+        .and_then(|pending| pending.workspace_id.clone())
+}
+
+pub(crate) async fn resolve_auth_event_workspace_scope(
+    state: &GatewayState,
+    user: &crate::channels::web::auth::UserIdentity,
+    requested_workspace: Option<&str>,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let requested_workspace_id = resolve_requested_workspace_id(state, user, requested_workspace)
+        .await?
+        .map(|id| id.to_string());
+    if requested_workspace_id.is_some() {
+        return Ok(requested_workspace_id);
+    }
+
+    Ok(active_auth_workspace_scope(state, &user.user_id).await)
+}
+
 // ── SSE / WebSocket handlers ───────────────────────────────────────────
 
 pub async fn chat_events_handler(
     State(state): State<Arc<GatewayState>>,
     AuthenticatedUser(user): AuthenticatedUser,
+    Query(workspace_query): Query<WorkspaceQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    state.sse.subscribe(Some(user.user_id)).ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Too many connections".to_string(),
-    ))
+    let workspace_scope =
+        resolve_requested_workspace_id(&state, &user, workspace_query.workspace.as_deref())
+            .await?
+            .map(|id| id.to_string());
+    state
+        .sse
+        .subscribe_scoped(Some(user.user_id), workspace_scope)
+        .ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many connections".to_string(),
+        ))
 }
 
 pub async fn chat_ws_handler(
@@ -53,6 +346,7 @@ pub async fn chat_ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<GatewayState>>,
     AuthenticatedUser(identity): AuthenticatedUser,
+    Query(workspace_query): Query<WorkspaceQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     // Validate Origin header to prevent cross-site WebSocket hijacking.
     let origin = headers
@@ -78,8 +372,12 @@ pub async fn chat_ws_handler(
             "WebSocket origin not allowed".to_string(),
         ));
     }
+    let workspace_id =
+        resolve_requested_workspace_id(&state, &identity, workspace_query.workspace.as_deref())
+            .await?
+            .map(|id| id.to_string());
     Ok(ws.on_upgrade(move |socket| {
-        crate::channels::web::ws::handle_ws_connection(socket, state, identity)
+        crate::channels::web::ws::handle_ws_connection(socket, state, identity, workspace_id)
     }))
 }
 
@@ -90,6 +388,7 @@ pub struct HistoryQuery {
     pub thread_id: Option<String>,
     pub limit: Option<usize>,
     pub before: Option<String>,
+    pub workspace: Option<String>,
 }
 
 pub async fn chat_history_handler(
@@ -133,18 +432,20 @@ pub async fn chat_history_handler(
     };
 
     // Verify the thread belongs to the authenticated user before returning any data.
+    let workspace_id =
+        resolve_requested_workspace_id(&state, &identity, query.workspace.as_deref()).await?;
     if query.thread_id.is_some()
         && let Some(ref store) = state.store
     {
         let owned = store
-            .conversation_belongs_to_user(thread_id, &identity.user_id)
+            .conversation_belongs_to_user(thread_id, &identity.user_id, workspace_id)
             .await
-            .unwrap_or(false);
+            .map_err(|e| {
+                tracing::error!(thread_id = %thread_id, error = %e, "DB error during thread ownership check");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string())
+            })?;
         if !owned {
-            let sess = session.lock().await;
-            if !sess.threads.contains_key(&thread_id) {
-                return Err((StatusCode::NOT_FOUND, "Thread not found".to_string()));
-            }
+            return Err((StatusCode::NOT_FOUND, "Thread not found".to_string()));
         }
     }
 
@@ -260,6 +561,7 @@ pub async fn chat_history_handler(
 pub async fn chat_threads_handler(
     State(state): State<Arc<GatewayState>>,
     AuthenticatedUser(identity): AuthenticatedUser,
+    Query(workspace_query): Query<WorkspaceQuery>,
 ) -> Result<Json<ThreadListResponse>, (StatusCode, String)> {
     let session_manager = state.session_manager.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
@@ -272,14 +574,17 @@ pub async fn chat_threads_handler(
 
     // Try DB first for persistent thread list
     if let Some(ref store) = state.store {
+        let workspace_id =
+            resolve_requested_workspace_id(&state, &identity, workspace_query.workspace.as_deref())
+                .await?;
         // Auto-create assistant thread if it doesn't exist
         let assistant_id = store
-            .get_or_create_assistant_conversation(&identity.user_id, "gateway")
+            .get_or_create_assistant_conversation(&identity.user_id, workspace_id, "gateway")
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         if let Ok(summaries) = store
-            .list_conversations_all_channels(&identity.user_id, 50)
+            .list_conversations_all_channels(&identity.user_id, workspace_id, 50)
             .await
         {
             let mut assistant_thread = None;
@@ -363,6 +668,7 @@ pub async fn chat_threads_handler(
 pub async fn chat_new_thread_handler(
     State(state): State<Arc<GatewayState>>,
     AuthenticatedUser(identity): AuthenticatedUser,
+    Query(workspace_query): Query<WorkspaceQuery>,
 ) -> Result<Json<ThreadInfo>, (StatusCode, String)> {
     let session_manager = state.session_manager.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
@@ -392,11 +698,15 @@ pub async fn chat_new_thread_handler(
     // Persist the empty conversation row with thread_type metadata synchronously
     // so that the subsequent loadThreads() call from the frontend sees it.
     if let Some(ref store) = state.store {
+        let workspace_id =
+            resolve_requested_workspace_id(&state, &identity, workspace_query.workspace.as_deref())
+                .await?;
         match store
             .ensure_conversation(
                 thread_id,
                 "gateway",
                 &identity.user_id,
+                workspace_id,
                 None,
                 Some("gateway"),
             )

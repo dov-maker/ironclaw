@@ -429,7 +429,7 @@ mod advanced {
 
         let routine = rig
             .database()
-            .get_routine_by_name("test-user", "telegram-bug-watcher")
+            .get_routine_by_name("test-user", None, "telegram-bug-watcher")
             .await
             .expect("get_routine_by_name")
             .expect("telegram-bug-watcher should exist");
@@ -505,7 +505,7 @@ mod advanced {
 
         let routine = rig
             .database()
-            .get_routine_by_name("test-user", "any-channel-bug-watcher")
+            .get_routine_by_name("test-user", None, "any-channel-bug-watcher")
             .await
             .expect("get_routine_by_name")
             .expect("any-channel-bug-watcher should exist");
@@ -833,7 +833,7 @@ mod advanced {
         // assistant conversation and seed the greeting if empty.
         let db = rig.database();
         let conv_id = db
-            .get_or_create_assistant_conversation("default", "gateway")
+            .get_or_create_assistant_conversation("default", None, "gateway")
             .await
             .expect("create assistant conversation");
 
@@ -897,7 +897,7 @@ mod advanced {
         // 1. Seed the greeting via the DB (simulates chat_threads_handler).
         let db = rig.database();
         let conv_id = db
-            .get_or_create_assistant_conversation("default", "gateway")
+            .get_or_create_assistant_conversation("default", None, "gateway")
             .await
             .expect("create assistant conversation");
         static GREETING: &str = include_str!("../src/workspace/seeds/GREETING.md");
