@@ -649,8 +649,7 @@ pub fn spawn_multi_user_heartbeat(
                         );
                     }
 
-                    let mut runner =
-                        HeartbeatRunner::new(cfg, hyg, snapshot, workspace, llm_clone);
+                    let mut runner = HeartbeatRunner::new(cfg, hyg, snapshot, workspace, llm_clone);
                     if let Some(tx) = tx {
                         runner = runner.with_response_channel(tx);
                     }
