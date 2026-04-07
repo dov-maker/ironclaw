@@ -451,8 +451,14 @@ impl Agent {
                     .await
                     .ok();
                 if let Some(id) = thread_id {
-                    self.persist_assistant_response(id, "gateway", "default", BOOTSTRAP_GREETING)
-                        .await;
+                    self.persist_assistant_response(
+                        id,
+                        "gateway",
+                        "default",
+                        BOOTSTRAP_GREETING,
+                        None,
+                    )
+                    .await;
                 }
                 thread_id
             } else {

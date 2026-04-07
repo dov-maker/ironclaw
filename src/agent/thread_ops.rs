@@ -46,10 +46,35 @@ impl Agent {
         message: &IncomingMessage,
         external_thread_id: &str,
     ) -> Option<String> {
-        // Only hydrate UUID-shaped thread IDs (web gateway uses UUIDs)
+        // Determine the conversation UUID to hydrate from.
+        // UUID-shaped IDs (web gateway) are used directly; non-UUID IDs
+        // (e.g. Slack channel/thread_ts) are resolved via a DB lookup on
+        // the conversations.thread_id column.
         let thread_uuid = match Uuid::parse_str(external_thread_id) {
             Ok(id) => id,
-            Err(_) => return None,
+            Err(_) => {
+                // Non-UUID external scope — look up by (user, channel, thread_id).
+                let store = self.store()?;
+                match store
+                    .find_conversation_by_scope(
+                        &message.user_id,
+                        &message.channel,
+                        external_thread_id,
+                    )
+                    .await
+                {
+                    Ok(Some(id)) => id,
+                    Ok(None) => return None, // No prior conversation — nothing to hydrate.
+                    Err(e) => {
+                        tracing::warn!(
+                            channel = %message.channel,
+                            thread_id = %external_thread_id,
+                            "Failed to look up conversation by scope: {e}"
+                        );
+                        return None;
+                    }
+                }
+            }
         };
 
         // Check if already in memory
@@ -442,6 +467,7 @@ impl Agent {
             &message.channel,
             &message.user_id,
             effective_content,
+            message.conversation_scope(),
         )
         .await;
 
@@ -533,6 +559,7 @@ impl Agent {
                     thread_id,
                     &message.channel,
                     &message.user_id,
+                    message.conversation_scope(),
                     turn_number,
                     &tool_calls,
                     narrative.as_deref(),
@@ -543,6 +570,7 @@ impl Agent {
                     &message.channel,
                     &message.user_id,
                     &response,
+                    message.conversation_scope(),
                 )
                 .await;
 
@@ -634,9 +662,10 @@ impl Agent {
         thread_id: Uuid,
         channel: &str,
         user_id: &str,
+        external_thread_id: Option<&str>,
     ) -> bool {
         match store
-            .ensure_conversation(thread_id, channel, user_id, None)
+            .ensure_conversation(thread_id, channel, user_id, external_thread_id)
             .await
         {
             Ok(true) => true,
@@ -670,6 +699,7 @@ impl Agent {
         channel: &str,
         user_id: &str,
         user_input: &str,
+        external_thread_id: Option<&str>,
     ) {
         let store = match self.store() {
             Some(s) => Arc::clone(s),
@@ -677,7 +707,7 @@ impl Agent {
         };
 
         if !self
-            .ensure_writable_conversation(&store, thread_id, channel, user_id)
+            .ensure_writable_conversation(&store, thread_id, channel, user_id, external_thread_id)
             .await
         {
             return;
@@ -702,6 +732,7 @@ impl Agent {
         channel: &str,
         user_id: &str,
         response: &str,
+        external_thread_id: Option<&str>,
     ) {
         let store = match self.store() {
             Some(s) => Arc::clone(s),
@@ -709,7 +740,7 @@ impl Agent {
         };
 
         if !self
-            .ensure_writable_conversation(&store, thread_id, channel, user_id)
+            .ensure_writable_conversation(&store, thread_id, channel, user_id, external_thread_id)
             .await
         {
             return;
@@ -730,11 +761,13 @@ impl Agent {
     /// Content is a JSON object: `{ "calls": [...], "narrative": "..." }`.
     /// The `calls` array contains tool call summaries with optional `rationale`
     /// and `tool_call_id` fields. Legacy rows may be plain JSON arrays.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn persist_tool_calls(
         &self,
         thread_id: Uuid,
         channel: &str,
         user_id: &str,
+        external_thread_id: Option<&str>,
         turn_number: usize,
         tool_calls: &[crate::agent::session::TurnToolCall],
         narrative: Option<&str>,
@@ -804,7 +837,7 @@ impl Agent {
         };
 
         if !self
-            .ensure_writable_conversation(&store, thread_id, channel, user_id)
+            .ensure_writable_conversation(&store, thread_id, channel, user_id, external_thread_id)
             .await
         {
             return;
@@ -1505,6 +1538,7 @@ impl Agent {
                         thread_id,
                         &message.channel,
                         &message.user_id,
+                        message.conversation_scope(),
                         turn_number,
                         &tool_calls,
                         narrative.as_deref(),
@@ -1515,6 +1549,7 @@ impl Agent {
                         &message.channel,
                         &message.user_id,
                         &response,
+                        message.conversation_scope(),
                     )
                     .await;
                     let _ = self
@@ -1592,6 +1627,7 @@ impl Agent {
                         &message.channel,
                         &message.user_id,
                         &rejection,
+                        message.conversation_scope(),
                     )
                     .await;
                 }
@@ -1636,6 +1672,7 @@ impl Agent {
                     &message.channel,
                     &message.user_id,
                     &instructions,
+                    message.conversation_scope(),
                 )
                 .await;
             }
