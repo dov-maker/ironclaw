@@ -36,6 +36,7 @@ mod sandbox;
 mod search;
 mod secrets;
 mod skills;
+pub(crate) mod snapshot;
 mod transcription;
 mod tunnel;
 mod wasm;
@@ -68,6 +69,7 @@ pub use self::sandbox::{AcpModeConfig, ClaudeCodeConfig, SandboxModeConfig};
 pub use self::search::WorkspaceSearchConfig;
 pub use self::secrets::SecretsConfig;
 pub use self::skills::SkillsConfig;
+pub use self::snapshot::SnapshotConfig;
 pub use self::transcription::TranscriptionConfig;
 pub use self::tunnel::TunnelConfig;
 pub use self::wasm::WasmConfig;
@@ -111,6 +113,7 @@ pub struct Config {
     pub builder: BuilderModeConfig,
     pub heartbeat: HeartbeatConfig,
     pub hygiene: HygieneConfig,
+    pub snapshot: SnapshotConfig,
     pub routines: RoutineConfig,
     pub sandbox: SandboxModeConfig,
     pub claude_code: ClaudeCodeConfig,
@@ -182,6 +185,7 @@ impl Config {
             },
             heartbeat: HeartbeatConfig::default(),
             hygiene: HygieneConfig::default(),
+            snapshot: SnapshotConfig::default(),
             routines: RoutineConfig {
                 enabled: false,
                 ..RoutineConfig::default()
@@ -405,6 +409,7 @@ impl Config {
             builder: BuilderModeConfig::resolve(settings)?,
             heartbeat: HeartbeatConfig::resolve(settings)?,
             hygiene: HygieneConfig::resolve(settings)?,
+            snapshot: snapshot::SnapshotConfig::resolve()?,
             routines: RoutineConfig::resolve(settings)?,
             sandbox: SandboxModeConfig::resolve(settings)?,
             claude_code: ClaudeCodeConfig::resolve(settings)?,

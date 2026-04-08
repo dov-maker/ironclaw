@@ -228,6 +228,7 @@ pub struct Agent {
     pub(super) context_monitor: ContextMonitor,
     pub(super) heartbeat_config: Option<HeartbeatConfig>,
     pub(super) hygiene_config: Option<crate::config::HygieneConfig>,
+    pub(super) snapshot_config: Option<crate::config::SnapshotConfig>,
     pub(super) routine_config: Option<RoutineConfig>,
     /// Shared routine-engine slot used for internal event matching and for exposing
     /// the engine to gateway/manual trigger entry points.
@@ -262,6 +263,7 @@ impl Agent {
         channels: Arc<ChannelManager>,
         heartbeat_config: Option<HeartbeatConfig>,
         hygiene_config: Option<crate::config::HygieneConfig>,
+        snapshot_config: Option<crate::config::SnapshotConfig>,
         routine_config: Option<RoutineConfig>,
         context_manager: Option<Arc<ContextManager>>,
         session_manager: Option<Arc<SessionManager>>,
@@ -305,6 +307,7 @@ impl Agent {
             context_monitor: ContextMonitor::new(),
             heartbeat_config,
             hygiene_config,
+            snapshot_config,
             routine_config,
             routine_engine_slot: Arc::new(tokio::sync::RwLock::new(None)),
             mission_manager_slot: Arc::new(tokio::sync::RwLock::new(None)),
@@ -878,11 +881,21 @@ impl Agent {
                         .map(|h| h.to_workspace_config())
                         .unwrap_or_default();
 
+                    let snapshot = self
+                        .snapshot_config
+                        .as_ref()
+                        .map(|s| s.to_workspace_config(workspace.user_id()))
+                        .unwrap_or_else(|| {
+                            crate::config::SnapshotConfig::default()
+                                .to_workspace_config(workspace.user_id())
+                        });
+
                     if config.multi_tenant {
                         if let Some(system) = self.system_store() {
                             Some(spawn_multi_user_heartbeat(
                                 config,
                                 hygiene,
+                                self.snapshot_config.clone().unwrap_or_default(),
                                 self.cheap_llm().clone(),
                                 Some(notify_tx),
                                 system,
@@ -895,6 +908,7 @@ impl Agent {
                         Some(spawn_heartbeat(
                             config,
                             hygiene,
+                            snapshot,
                             workspace.clone(),
                             self.cheap_llm().clone(),
                             Some(notify_tx),
