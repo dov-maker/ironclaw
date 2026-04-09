@@ -796,11 +796,27 @@ impl ShellTool {
             )));
         }
 
-        // Determine working directory
-        let cwd = workdir
-            .map(PathBuf::from)
-            .or_else(|| self.working_dir.clone())
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        // Determine working directory, falling back if the requested path
+        // no longer exists (e.g. deleted temp dir, stale routine config).
+        let cwd = {
+            let requested = workdir
+                .map(PathBuf::from)
+                .or_else(|| self.working_dir.clone());
+
+            match requested {
+                Some(dir) if dir.is_dir() => dir,
+                Some(dir) => {
+                    let fallback = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                    tracing::warn!(
+                        requested = %dir.display(),
+                        fallback = %fallback.display(),
+                        "requested working directory does not exist or is not a directory, falling back"
+                    );
+                    fallback
+                }
+                None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            }
+        };
 
         // Determine timeout
         let timeout_duration = timeout.map(Duration::from_secs).unwrap_or(self.timeout);
@@ -1685,5 +1701,33 @@ mod tests {
         assert_eq!(r2, RiskLevel::High); // safety: test code
         let r3 = classify_command_risk("DROP table users;");
         assert_eq!(r3, RiskLevel::High); // safety: test code
+    }
+
+    #[tokio::test]
+    async fn test_nonexistent_workdir_falls_back() {
+        let tool = ShellTool::new();
+        let ctx = JobContext::default();
+
+        // Create a temp dir then delete it to guarantee a nonexistent path
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let gone = tmp.path().to_path_buf();
+        drop(tmp); // deletes the directory
+
+        let result = tool
+            .execute(
+                serde_json::json!({
+                    "command": "pwd",
+                    "workdir": gone.to_str().unwrap()
+                }),
+                &ctx,
+            )
+            .await
+            .expect("should succeed with fallback workdir");
+
+        let output = result.result.get("output").unwrap().as_str().unwrap();
+        // The output should be a valid directory (the fallback), not the
+        // deleted one.
+        assert!(!output.contains(gone.to_str().unwrap()));
+        assert_eq!(result.result.get("exit_code").unwrap().as_i64().unwrap(), 0);
     }
 }
