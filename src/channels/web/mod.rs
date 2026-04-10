@@ -19,6 +19,7 @@ pub(crate) mod handlers;
 pub mod log_layer;
 pub mod oauth;
 pub mod openai_compat;
+pub mod permissions;
 pub mod responses_api;
 pub mod server;
 pub mod sse;
@@ -35,6 +36,10 @@ pub mod test_helpers;
 
 #[cfg(test)]
 mod tests;
+
+/// Re-exported for integration tests. The canonical definition lives in
+/// `handlers::workspaces` but that module is `pub(crate)`.
+pub use self::handlers::workspaces::workspace_scope_user_id;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
