@@ -94,6 +94,39 @@ pub type PromptQueue = Arc<
 pub type RoutineEngineSlot =
     Arc<tokio::sync::RwLock<Option<Arc<crate::agent::routine_engine::RoutineEngine>>>>;
 
+/// Catch-panic layer that truncates panic payloads to avoid leaking sensitive
+/// data.  Shared by the gateway's own routes and any additional (webhook)
+/// routes merged into the same server.
+fn catch_panic_layer() -> tower_http::catch_panic::CatchPanicLayer<
+    impl Fn(Box<dyn std::any::Any + Send + 'static>) -> axum::http::Response<axum::body::Body> + Clone,
+> {
+    tower_http::catch_panic::CatchPanicLayer::custom(
+        |panic_info: Box<dyn std::any::Any + Send + 'static>| {
+            let detail = if let Some(s) = panic_info.downcast_ref::<String>() {
+                s.clone()
+            } else if let Some(s) = panic_info.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else {
+                "unknown panic".to_string()
+            };
+            let safe_detail = if detail.len() > 200 {
+                let end = detail.floor_char_boundary(200);
+                format!("{}…", &detail[..end])
+            } else {
+                detail
+            };
+            tracing::error!("Handler panicked: {}", safe_detail);
+            axum::http::Response::builder()
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "text/plain")
+                .body(axum::body::Body::from("Internal Server Error"))
+                .unwrap_or_else(|_| {
+                    axum::http::Response::new(axum::body::Body::from("Internal Server Error"))
+                })
+        },
+    )
+}
+
 fn redact_oauth_state_for_logs(state: &str) -> String {
     let digest = Sha256::digest(state.as_bytes());
     let mut short_hash = String::with_capacity(12);
@@ -527,6 +560,7 @@ pub async fn start_server(
     addr: SocketAddr,
     state: Arc<GatewayState>,
     auth: CombinedAuthState,
+    additional_routes: Vec<Router>,
 ) -> Result<SocketAddr, crate::error::ChannelError> {
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
         crate::error::ChannelError::StartupFailed {
@@ -889,33 +923,7 @@ pub async fn start_server(
         .merge(projects)
         .merge(protected)
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024)) // 10 MB max request body (image uploads)
-        .layer(tower_http::catch_panic::CatchPanicLayer::custom(
-            |panic_info: Box<dyn std::any::Any + Send + 'static>| {
-                let detail = if let Some(s) = panic_info.downcast_ref::<String>() {
-                    s.clone()
-                } else if let Some(s) = panic_info.downcast_ref::<&str>() {
-                    (*s).to_string()
-                } else {
-                    "unknown panic".to_string()
-                };
-                // Truncate panic payload to avoid leaking sensitive data into logs.
-                // Use floor_char_boundary to avoid panicking on multi-byte UTF-8.
-                let safe_detail = if detail.len() > 200 {
-                    let end = detail.floor_char_boundary(200);
-                    format!("{}…", &detail[..end])
-                } else {
-                    detail
-                };
-                tracing::error!("Handler panicked: {}", safe_detail);
-                axum::http::Response::builder()
-                    .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .header("content-type", "text/plain")
-                    .body(axum::body::Body::from("Internal Server Error"))
-                    .unwrap_or_else(|_| {
-                        axum::http::Response::new(axum::body::Body::from("Internal Server Error"))
-                    })
-            },
-        ))
+        .layer(catch_panic_layer())
         .layer(cors)
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -930,6 +938,20 @@ pub async fn start_server(
             BASE_CSP_HEADER.clone(),
         ))
         .with_state(state.clone());
+
+    // Merge webhook routes (WASM channels, HTTP channel, etc.) so they are
+    // reachable on the gateway port.  These routes already have their own
+    // state applied and use channel-specific auth (HMAC, Ed25519, secret
+    // headers), bypassing gateway bearer-token auth.  The separate
+    // WebhookServer still runs for tunnel-based setups.
+    let mut app = app;
+    for route in additional_routes {
+        app = app.merge(
+            route
+                .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
+                .layer(catch_panic_layer()),
+        );
+    }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     *state.shutdown_tx.write().await = Some(shutdown_tx);
@@ -5010,7 +5032,7 @@ mod tests {
             "test-token".to_string(),
             "test".to_string(),
         ));
-        let bound = start_server(addr, state.clone(), auth)
+        let bound = start_server(addr, state.clone(), auth, Vec::new())
             .await
             .expect("server should start");
 
@@ -6564,5 +6586,57 @@ mod tests {
     fn test_is_local_origin_rejects_garbage() {
         assert!(!is_local_origin("not-a-url"));
         assert!(!is_local_origin(""));
+    }
+
+    #[tokio::test]
+    async fn test_additional_routes_reachable_and_no_collision() {
+        use std::net::SocketAddr;
+
+        use axum::routing::post;
+
+        let state = test_gateway_state(None);
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let auth = CombinedAuthState::from(crate::channels::web::auth::MultiAuthState::single(
+            "test-token".to_string(),
+            "test".to_string(),
+        ));
+
+        // Create a simple additional router simulating a webhook endpoint.
+        let extra = axum::Router::new().route(
+            "/webhook/test-channel",
+            post(|| async { axum::http::StatusCode::OK }),
+        );
+
+        let bound = start_server(addr, state, auth, vec![extra])
+            .await
+            .expect("server should start with additional routes");
+
+        let client = reqwest::Client::new();
+
+        // Additional route is reachable
+        let resp = client
+            .post(format!("http://{}/webhook/test-channel", bound))
+            .send()
+            .await
+            .expect("webhook route should be reachable");
+        assert_eq!(resp.status(), 200);
+
+        // Gateway's own /api/health still works (no collision)
+        let resp = client
+            .get(format!("http://{}/api/health", bound))
+            .send()
+            .await
+            .expect("health route should still work");
+        assert_eq!(resp.status(), 200);
+
+        // Gateway's own /oauth/callback still resolves (not overridden)
+        let resp = client
+            .get(format!("http://{}/oauth/callback", bound))
+            .send()
+            .await
+            .expect("oauth callback should still work");
+        // May return 400 (missing params) but NOT 404 — proves the gateway
+        // handler is still registered, not replaced by a webhook handler.
+        assert_ne!(resp.status(), 404);
     }
 }
