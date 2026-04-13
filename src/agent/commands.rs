@@ -690,51 +690,58 @@ impl Agent {
         tenant: &crate::tenant::TenantCtx,
     ) -> Result<SubmissionResult, Error> {
         match command {
-            "help" => Ok(SubmissionResult::response(concat!(
-                "System:\n",
-                "  /help             Show this help\n",
-                "  /model [name]     Show or switch the active model\n",
-                "  /version          Show version info\n",
-                "  /tools            List available tools\n",
-                "  /debug            Toggle debug mode\n",
-                "  /reasoning [N|all] Show agent reasoning for turns\n",
-                "  /ping             Connectivity check\n",
-                "\n",
-                "Jobs:\n",
-                "  /job <desc>       Create a new job\n",
-                "  /status [id]      Check job status\n",
-                "  /cancel <id>      Cancel a job\n",
-                "  /list             List all jobs\n",
-                "\n",
-                "Plans:\n",
-                "  /plan <desc>      Create an execution plan\n",
-                "  /plan approve [ref] Approve and start execution\n",
-                "  /plan status [ref]  Check plan progress\n",
-                "  /plan revise [ref]  Revise with feedback\n",
-                "  /plan list        List all plans\n",
-                "\n",
-                "Session:\n",
-                "  /undo             Undo last turn\n",
-                "  /redo             Redo undone turn\n",
-                "  /compact          Compress context window\n",
-                "  /clear            Clear current thread\n",
-                "  /interrupt        Stop current operation\n",
-                "  /new              New conversation thread\n",
-                "  /thread <id>      Switch to thread\n",
-                "  /resume           Resume a previous conversation\n",
-                "\n",
-                "Skills:\n",
-                "  /skills             List installed skills\n",
-                "  /skills search <q>  Search ClawHub registry\n",
-                "\n",
-                "Agent:\n",
-                "  /heartbeat        Run heartbeat check\n",
-                "  /summarize        Summarize current thread\n",
-                "  /suggest          Suggest next steps\n",
-                "  /restart          Gracefully restart the process\n",
-                "\n",
-                "  /quit             Exit",
-            ))),
+            "help" => {
+                let skills_search = if self.skill_catalog().is_some() {
+                    "  /skills search <q>  Search ClawHub registry\n"
+                } else {
+                    ""
+                };
+                Ok(SubmissionResult::response(format!(
+                    "\
+System:
+  /help             Show this help
+  /model [name]     Show or switch the active model
+  /version          Show version info
+  /tools            List available tools
+  /debug            Toggle debug mode
+  /reasoning [N|all] Show agent reasoning for turns
+  /ping             Connectivity check
+
+Jobs:
+  /job <desc>       Create a new job
+  /status [id]      Check job status
+  /cancel <id>      Cancel a job
+  /list             List all jobs
+
+Plans:
+  /plan <desc>      Create an execution plan
+  /plan approve [ref] Approve and start execution
+  /plan status [ref]  Check plan progress
+  /plan revise [ref]  Revise with feedback
+  /plan list        List all plans
+
+Session:
+  /undo             Undo last turn
+  /redo             Redo undone turn
+  /compact          Compress context window
+  /clear            Clear current thread
+  /interrupt        Stop current operation
+  /new              New conversation thread
+  /thread <id>      Switch to thread
+  /resume           Resume a previous conversation
+
+Skills:
+  /skills             List installed skills
+{skills_search}\
+Agent:
+  /heartbeat        Run heartbeat check
+  /summarize        Summarize current thread
+  /suggest          Suggest next steps
+  /restart          Gracefully restart the process
+
+  /quit             Exit"
+                )))
+            }
 
             "ping" => Ok(SubmissionResult::response("pong!")),
 
@@ -832,9 +839,12 @@ impl Agent {
                 } else if args.is_empty() {
                     self.handle_skills_list().await
                 } else {
-                    Ok(SubmissionResult::error(
-                        "Usage: /skills or /skills search <query>",
-                    ))
+                    let hint = if self.skill_catalog().is_some() {
+                        "Usage: /skills or /skills search <query>"
+                    } else {
+                        "Usage: /skills"
+                    };
+                    Ok(SubmissionResult::error(hint))
                 }
             }
 
@@ -942,10 +952,15 @@ impl Agent {
         };
 
         let skills = guard.skills();
+        let has_catalog = self.skill_catalog().is_some();
+
         if skills.is_empty() {
-            return Ok(SubmissionResult::response(
-                "No skills installed.\n\nUse /skills search <query> to find skills on ClawHub.",
-            ));
+            let msg = if has_catalog {
+                "No skills installed.\n\nUse /skills search <query> to find skills on ClawHub."
+            } else {
+                "No skills installed."
+            };
+            return Ok(SubmissionResult::response(msg));
         }
 
         let mut out = String::from("Installed skills:\n\n");
@@ -961,7 +976,9 @@ impl Agent {
                 s.manifest.name, s.manifest.version, s.trust, desc,
             ));
         }
-        out.push_str("\nUse /skills search <query> to find more on ClawHub.");
+        if has_catalog {
+            out.push_str("\nUse /skills search <query> to find more on ClawHub.");
+        }
 
         Ok(SubmissionResult::response(out))
     }

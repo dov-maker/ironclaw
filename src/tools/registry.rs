@@ -311,6 +311,23 @@ impl ToolRegistry {
         tools.remove(&key)
     }
 
+    /// Unregister a tool (sync version for startup/registration paths).
+    pub fn unregister_sync(&self, name: &str) {
+        match self.tools.try_write() {
+            Ok(mut tools) => {
+                if let Some(key) = Self::resolve_key(&tools, name) {
+                    tools.remove(&key);
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    tool = name,
+                    "unregister_sync: lock contested, skipping removal"
+                );
+            }
+        }
+    }
+
     /// Get a tool by name.
     ///
     /// Falls back to a hyphen→underscore alias when the exact name is not
@@ -742,22 +759,40 @@ impl ToolRegistry {
     /// Register skill management tools (list, search, install, remove).
     ///
     /// These allow the LLM to manage prompt-level skills through conversation.
+    /// When `catalog` is `None` (ClawHub disabled), `skill_search` is omitted
+    /// and `skill_install` only accepts content installs.
     pub fn register_skill_tools(
         &self,
         registry: Arc<std::sync::RwLock<SkillRegistry>>,
-        catalog: Arc<SkillCatalog>,
+        catalog: Option<Arc<SkillCatalog>>,
     ) {
         self.register_sync(Arc::new(SkillListTool::new(Arc::clone(&registry))));
-        self.register_sync(Arc::new(SkillSearchTool::new(
-            Arc::clone(&registry),
-            Arc::clone(&catalog),
-        )));
+        self.register_sync(Arc::new(SkillRemoveTool::new(Arc::clone(&registry))));
         self.register_sync(Arc::new(SkillInstallTool::new(
             Arc::clone(&registry),
-            Arc::clone(&catalog),
+            catalog.clone(),
         )));
-        self.register_sync(Arc::new(SkillRemoveTool::new(registry)));
-        tracing::debug!("Registered 4 skill management tools");
+
+        // Base tools: list, remove, install
+        let mut count = 3;
+
+        if let Some(ref catalog) = catalog {
+            self.register_sync(Arc::new(SkillSearchTool::new(
+                registry,
+                Arc::clone(catalog),
+            )));
+            count += 1;
+        } else {
+            // Ensure skill_search is removed if previously registered (e.g. when
+            // re-registering with catalog disabled after an initial registration).
+            self.unregister_sync("skill_search");
+        }
+
+        tracing::debug!(
+            "Registered {} skill management tools (clawhub={})",
+            count,
+            catalog.is_some()
+        );
     }
 
     /// Register routine management tools.
@@ -1741,5 +1776,45 @@ mod tests {
         let removed = registry.unregister("my-mcp-search").await;
         assert!(removed.is_some(), "unregister must resolve hyphen alias");
         assert!(!registry.has("my_mcp_search").await, "tool should be gone");
+    }
+    #[tokio::test]
+    async fn test_register_skill_tools_without_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::new();
+        let sr = Arc::new(std::sync::RwLock::new(ironclaw_skills::SkillRegistry::new(
+            dir.path().to_path_buf(),
+        )));
+        registry.register_skill_tools(sr, None);
+        assert!(registry.has("skill_list").await);
+        assert!(registry.has("skill_remove").await);
+        assert!(registry.has("skill_install").await);
+        assert!(
+            !registry.has("skill_search").await,
+            "skill_search should not be registered without catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_register_skill_tools_without_catalog_removes_prior_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::new();
+        let sr = Arc::new(std::sync::RwLock::new(ironclaw_skills::SkillRegistry::new(
+            dir.path().to_path_buf(),
+        )));
+        let catalog = Arc::new(ironclaw_skills::catalog::SkillCatalog::with_url(
+            "http://127.0.0.1:1",
+        ));
+        // First register with catalog (installs skill_search)
+        registry.register_skill_tools(Arc::clone(&sr), Some(catalog));
+        assert!(
+            registry.has("skill_search").await,
+            "skill_search should be registered with catalog"
+        );
+        // Re-register without catalog (should remove skill_search)
+        registry.register_skill_tools(sr, None);
+        assert!(
+            !registry.has("skill_search").await,
+            "skill_search should be removed when re-registering without catalog"
+        );
     }
 }

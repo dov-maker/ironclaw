@@ -161,7 +161,12 @@ pub async fn skills_install_handler(
         ));
     }
 
-    tracing::info!(user_id = %user.user_id, skill = %req.name, "skill install requested");
+    let skill_label = req
+        .name
+        .as_deref()
+        .or(req.slug.as_deref())
+        .unwrap_or("<url/content>");
+    tracing::info!(user_id = %user.user_id, skill = %skill_label, "skill install requested");
 
     let registry = state.skill_registry.as_ref().ok_or((
         StatusCode::NOT_IMPLEMENTED,
@@ -169,9 +174,22 @@ pub async fn skills_install_handler(
     ))?;
 
     let mut resolved_download_key = None;
+    let name = req.name.as_deref().unwrap_or("");
     let content = if let Some(ref raw) = req.content {
         raw.clone()
-    } else if let Some(ref url) = req.url {
+    } else if let Some(url) = req.url.as_deref().filter(|s| !s.is_empty()) {
+        // Block URL installs when ClawHub is disabled. We cannot reliably
+        // distinguish a direct URL from a ClawHub mirror or proxy, so
+        // disabling ClawHub must also disable all URL-based fetches to
+        // enforce the operator's intent.
+        if state.skill_catalog.is_none() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "URL-based skill installs are disabled when ClawHub is disabled \
+                 (CLAWHUB_ENABLED=false). Provide 'content' directly."
+                    .to_string(),
+            ));
+        }
         // Fetch from explicit URL (with SSRF protection)
         crate::tools::builtin::skill_tools::fetch_skill_content(url)
             .await
@@ -179,14 +197,11 @@ pub async fn skills_install_handler(
     } else if let Some(ref catalog) = state.skill_catalog {
         let download_key = if let Some(slug) = req.slug.as_deref().filter(|s| !s.is_empty()) {
             slug.to_string()
-        } else if req.name.contains('/') {
-            req.name.clone()
-        } else {
-            let outcome = catalog.search(&req.name).await;
-            match ironclaw_skills::catalog::resolve_catalog_slug_for_name(
-                &req.name,
-                &outcome.results,
-            ) {
+        } else if name.contains('/') {
+            name.to_string()
+        } else if !name.is_empty() {
+            let outcome = catalog.search(name).await;
+            match ironclaw_skills::catalog::resolve_catalog_slug_for_name(name, &outcome.results) {
                 Ok(Some(resolved)) => resolved,
                 Ok(None) => {
                     let reason = outcome
@@ -196,12 +211,17 @@ pub async fn skills_install_handler(
                         StatusCode::BAD_REQUEST,
                         format!(
                             "Could not resolve skill name '{}' to a catalog slug: {}",
-                            req.name, reason
+                            name, reason
                         ),
                     ));
                 }
                 Err(e) => return Err((StatusCode::BAD_REQUEST, e.to_string())),
             }
+        } else {
+            return Ok(Json(ActionResponse::fail(
+                "Provide 'name' (for catalog lookup), 'url', or 'content' to install a skill."
+                    .to_string(),
+            )));
         };
         let url =
             ironclaw_skills::catalog::skill_download_url(catalog.registry_url(), &download_key);
@@ -211,16 +231,13 @@ pub async fn skills_install_handler(
             .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
     } else {
         return Ok(Json(ActionResponse::fail(
-            "Provide 'content' or 'url' to install a skill".to_string(),
+            "ClawHub registry is disabled. Provide 'content' to install a skill.".to_string(),
         )));
     };
 
     let normalized = ironclaw_skills::normalize_line_endings(&content);
-    let requested_identifier = install_requested_identifier(
-        &req.name,
-        req.slug.as_deref(),
-        resolved_download_key.as_deref(),
-    );
+    let requested_identifier =
+        install_requested_identifier(name, req.slug.as_deref(), resolved_download_key.as_deref());
 
     // Parse, check duplicates, and get install_dir under a brief read lock.
     let (user_dir, skill_name_from_parse, install_content) = {

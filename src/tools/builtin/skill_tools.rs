@@ -574,13 +574,13 @@ impl Tool for SkillSearchTool {
 
 pub struct SkillInstallTool {
     registry: Arc<std::sync::RwLock<SkillRegistry>>,
-    catalog: Arc<SkillCatalog>,
+    catalog: Option<Arc<SkillCatalog>>,
 }
 
 impl SkillInstallTool {
     pub fn new(
         registry: Arc<std::sync::RwLock<SkillRegistry>>,
-        catalog: Arc<SkillCatalog>,
+        catalog: Option<Arc<SkillCatalog>>,
     ) -> Self {
         Self { registry, catalog }
     }
@@ -622,37 +622,54 @@ impl Tool for SkillInstallTool {
     }
 
     fn description(&self) -> &str {
-        "Install a skill from SKILL.md content, a URL, or by name from the ClawHub catalog."
+        if self.catalog.is_some() {
+            "Install a skill from SKILL.md content, a URL, or by name from the ClawHub catalog."
+        } else {
+            "Install a skill from SKILL.md content."
+        }
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Skill name or slug (from search results)"
-                },
-                "slug": {
-                    "type": "string",
-                    "description": "Registry slug from catalog search results; preferred when installing from ClawHub"
-                },
-                "url": {
-                    "type": "string",
-                    "description": "Direct URL to a SKILL.md file"
-                },
-                "content": {
-                    "type": "string",
-                    "description": "Raw SKILL.md content to install directly"
-                },
-                "install_dependencies": {
-                    "type": "boolean",
-                    "description": "When true, also install companion skills declared in requires.skills. Defaults to false so dependency installs stay explicit in the approved tool call.",
-                    "default": false
+        if self.catalog.is_some() {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Skill name or slug (from search results)"
+                    },
+                    "slug": {
+                        "type": "string",
+                        "description": "Registry slug from catalog search results; preferred when installing from ClawHub"
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Direct URL to a SKILL.md file"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Raw SKILL.md content to install directly"
+                    },
+                    "install_dependencies": {
+                        "type": "boolean",
+                        "description": "When true, also install companion skills declared in requires.skills. Defaults to false so dependency installs stay explicit in the approved tool call.",
+                        "default": false
+                    }
                 }
-            },
-            "required": ["name"]
-        })
+            })
+        } else {
+            // Disabled mode: only content installs allowed
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "Raw SKILL.md content to install directly"
+                    }
+                },
+                "required": ["content"]
+            })
+        }
     }
 
     async fn execute(
@@ -661,7 +678,10 @@ impl Tool for SkillInstallTool {
         _ctx: &JobContext,
     ) -> Result<ToolOutput, ToolError> {
         let start = std::time::Instant::now();
-        let name = require_str(&params, "name")?;
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
         let install_dependencies = params
             .get("install_dependencies")
             .and_then(|v| v.as_bool())
@@ -678,7 +698,7 @@ impl Tool for SkillInstallTool {
         // shortcut, an agent that mis-interprets an active persona bundle
         // as "needs to be installed" will trigger a 404 against the
         // ClawHub registry for skills that exist only locally.
-        {
+        if let Some(name) = name {
             let guard = self
                 .registry
                 .read()
@@ -700,31 +720,50 @@ impl Tool for SkillInstallTool {
         }
 
         let content = if let Some(raw) = params.get("content").and_then(|v| v.as_str()) {
-            // Direct content provided
             raw.to_string()
         } else if let Some(url) = params
             .get("url")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         {
-            // Fetch from explicit URL
+            if self.catalog.is_none() {
+                return Err(ToolError::ExecutionFailed(
+                    "ClawHub registry is disabled (CLAWHUB_ENABLED=false). \
+                     Only 'content' installs are available."
+                        .into(),
+                ));
+            }
             fetch_skill_content(url).await.map_err(ToolError::from)?
-        } else {
+        } else if let Some(ref catalog) = self.catalog {
             // Look up in catalog and fetch
+            let name = name.ok_or_else(|| {
+                ToolError::ExecutionFailed(
+                    "Provide 'name' (for catalog lookup), 'url', or 'content' to install a skill."
+                        .into(),
+                )
+            })?;
             let download_key = resolve_catalog_download_key(
-                self.catalog.as_ref(),
+                catalog.as_ref(),
                 name,
                 requested_identifier.as_deref(),
             )
             .await?;
             requested_identifier = Some(download_key.clone());
-            let download_url = ironclaw_skills::catalog::skill_download_url(
-                self.catalog.registry_url(),
-                &download_key,
-            );
+            let download_url =
+                ironclaw_skills::catalog::skill_download_url(catalog.registry_url(), &download_key);
             fetch_skill_content(&download_url)
                 .await
                 .map_err(ToolError::from)?
+        } else {
+            // ClawHub disabled: only content installs are allowed. URL fetches
+            // are also blocked because we cannot distinguish a direct URL from
+            // a ClawHub mirror or proxy — disabling ClawHub must disable all
+            // remote skill fetching to honour the operator's intent.
+            return Err(ToolError::ExecutionFailed(
+                "ClawHub registry is disabled (CLAWHUB_ENABLED=false). \
+                 Only 'content' installs are available."
+                    .into(),
+            ));
         };
 
         let normalized = ironclaw_skills::normalize_line_endings(&content);
@@ -822,8 +861,19 @@ impl Tool for SkillInstallTool {
 
         let chain_report = if required_skills.is_empty() {
             ChainInstallReport::default()
-        } else if !install_dependencies {
-            let missing_required_skills = {
+        } else if let Some(catalog) = self.catalog.as_ref().filter(|_| install_dependencies) {
+            install_missing_skill_dependencies(
+                &self.registry,
+                catalog.registry_url(),
+                required_skills,
+                |url| async move { fetch_skill_content(&url).await },
+            )
+            .await?
+        } else {
+            // Either install_dependencies is false (user must install deps
+            // explicitly) or ClawHub is disabled (cannot fetch from registry).
+            // In both cases: report missing deps without fetching them.
+            let missing = {
                 let guard = self
                     .registry
                     .read()
@@ -833,19 +883,10 @@ impl Tool for SkillInstallTool {
                     .filter(|skill| !guard.has(skill))
                     .collect::<Vec<_>>()
             };
-
             ChainInstallReport {
-                pending_explicit_install: missing_required_skills,
+                pending_explicit_install: missing,
                 ..Default::default()
             }
-        } else {
-            install_missing_skill_dependencies(
-                &self.registry,
-                self.catalog.registry_url(),
-                required_skills,
-                |url| async move { fetch_skill_content(&url).await },
-            )
-            .await?
         };
 
         let output = build_skill_install_output(&installed_name, &chain_report);
@@ -1342,7 +1383,7 @@ mod tests {
     #[test]
     fn test_skill_install_schema() {
         use crate::tools::tool::ApprovalRequirement;
-        let tool = SkillInstallTool::new(test_registry(), test_catalog());
+        let tool = SkillInstallTool::new(test_registry(), Some(test_catalog()));
         assert_eq!(tool.name(), "skill_install");
         assert_eq!(
             tool.requires_approval(&serde_json::json!({})),
@@ -1353,6 +1394,11 @@ mod tests {
         assert!(schema["properties"].get("slug").is_some());
         assert!(schema["properties"].get("url").is_some());
         assert!(schema["properties"].get("content").is_some());
+        // name should not be required (it is optional for URL/content installs)
+        assert!(
+            schema.get("required").is_none(),
+            "skill_install should have no required parameters"
+        );
     }
 
     #[test]
@@ -1414,6 +1460,99 @@ mod tests {
         ];
 
         assert!(resolve_catalog_slug_for_name("Mortgage Calculator", &entries).is_err());
+    }
+
+    #[test]
+    fn test_skill_install_schema_without_catalog() {
+        use crate::tools::tool::ApprovalRequirement;
+        let tool = SkillInstallTool::new(test_registry(), None);
+        assert_eq!(tool.name(), "skill_install");
+        assert_eq!(
+            tool.requires_approval(&serde_json::json!({})),
+            ApprovalRequirement::UnlessAutoApproved
+        );
+    }
+
+    #[tokio::test]
+    async fn test_skill_install_rejects_empty_params() {
+        let tool = SkillInstallTool::new(test_registry(), Some(test_catalog()));
+        let ctx = crate::context::JobContext::default();
+        let result = tool.execute(serde_json::json!({}), &ctx).await;
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Provide") || err.contains("name"),
+            "Expected helpful error when no params given, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_skill_install_schema_disabled_only_content() {
+        let tool = SkillInstallTool::new(test_registry(), None);
+        let schema = tool.parameters_schema();
+        assert!(
+            schema["properties"].get("content").is_some(),
+            "disabled schema should include content"
+        );
+        assert!(
+            schema["properties"].get("url").is_none(),
+            "disabled schema should not include url"
+        );
+        assert!(
+            schema["properties"].get("name").is_none(),
+            "disabled schema should not include name"
+        );
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["content"]),
+            "content should be required when disabled"
+        );
+    }
+
+    #[test]
+    fn test_skill_install_description_disabled() {
+        let tool = SkillInstallTool::new(test_registry(), None);
+        assert!(
+            !tool.description().contains("URL"),
+            "disabled description should not mention URL"
+        );
+        assert!(
+            !tool.description().contains("ClawHub"),
+            "disabled description should not mention ClawHub"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_skill_install_blocks_url_when_clawhub_disabled() {
+        let tool = SkillInstallTool::new(test_registry(), None);
+        let ctx = crate::context::JobContext::default();
+        let result = tool
+            .execute(
+                serde_json::json!({"url": "https://example.com/SKILL.md"}),
+                &ctx,
+            )
+            .await;
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("disabled"),
+            "Expected disabled error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_skill_install_blocks_name_when_clawhub_disabled() {
+        let tool = SkillInstallTool::new(test_registry(), None);
+        let ctx = crate::context::JobContext::default();
+        let result = tool
+            .execute(serde_json::json!({"name": "some-skill"}), &ctx)
+            .await;
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("disabled"),
+            "Expected disabled error, got: {err}"
+        );
     }
 
     #[test]
