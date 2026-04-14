@@ -4,8 +4,8 @@
 //! Uses pluggable transports (HTTP, stdio, Unix) via the `McpTransport` trait.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::sync::RwLock;
@@ -63,10 +63,10 @@ pub struct McpClient {
     server_name: String,
 
     /// Request ID counter.
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
 
     /// Cached tools.
-    tools_cache: RwLock<Option<Vec<McpTool>>>,
+    tools_cache: Arc<RwLock<Option<Vec<McpTool>>>>,
 
     /// Session manager (shared across clients).
     session_manager: Option<Arc<McpSessionManager>>,
@@ -86,7 +86,10 @@ pub struct McpClient {
     /// Ensures the MCP initialize handshake runs exactly once.
     /// Uses `OnceCell` to serialize concurrent callers so only one
     /// actually sends the request; subsequent calls return immediately.
-    initialized: tokio::sync::OnceCell<InitializeResult>,
+    initialized: Arc<tokio::sync::OnceCell<InitializeResult>>,
+
+    /// HTTP user-specific client views keyed by runtime user id.
+    user_client_cache: Arc<Mutex<HashMap<String, Arc<McpClient>>>>,
 
     /// Test-only marker recording which constructor produced this client.
     /// Used by caller-level tests to assert the factory chose the correct path.
@@ -94,7 +97,29 @@ pub struct McpClient {
     constructor_kind: McpClientConstructor,
 }
 
+struct McpClientRuntimeState {
+    next_id: Arc<AtomicU64>,
+    tools_cache: Arc<RwLock<Option<Vec<McpTool>>>>,
+    initialized: Arc<tokio::sync::OnceCell<InitializeResult>>,
+}
+
 impl McpClient {
+    fn new_user_client_cache() -> Arc<Mutex<HashMap<String, Arc<McpClient>>>> {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    fn new_runtime_state() -> McpClientRuntimeState {
+        McpClientRuntimeState {
+            next_id: Arc::new(AtomicU64::new(1)),
+            tools_cache: Arc::new(RwLock::new(None)),
+            initialized: Arc::new(tokio::sync::OnceCell::new()),
+        }
+    }
+
+    fn shares_transport_runtime_state(&self) -> bool {
+        !self.transport.supports_http_features()
+    }
+
     /// Create a new simple MCP client (no authentication).
     ///
     /// Use this for local development servers or servers that don't require auth.
@@ -102,13 +127,14 @@ impl McpClient {
         let url: String = server_url.into();
         let name = extract_server_name(&url);
         let transport = Arc::new(HttpMcpTransport::new(url.clone(), name.clone()));
+        let runtime_state = Self::new_runtime_state();
 
         Self {
             transport,
             server_url: url,
             server_name: name,
-            next_id: AtomicU64::new(1),
-            tools_cache: RwLock::new(None),
+            next_id: runtime_state.next_id,
+            tools_cache: runtime_state.tools_cache,
             session_manager: None,
             secrets: None,
             // TODO(ownership): unauthenticated constructor; user_id set properly via
@@ -116,7 +142,8 @@ impl McpClient {
             user_id: "<unset>".to_string(),
             server_config: None,
             custom_headers: HashMap::new(),
-            initialized: tokio::sync::OnceCell::new(),
+            initialized: runtime_state.initialized,
+            user_client_cache: Self::new_user_client_cache(),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::Plain,
         }
@@ -129,13 +156,14 @@ impl McpClient {
         let name: String = server_name.into().replace('-', "_");
         let url: String = server_url.into();
         let transport = Arc::new(HttpMcpTransport::new(url.clone(), name.clone()));
+        let runtime_state = Self::new_runtime_state();
 
         Self {
             transport,
             server_url: url,
             server_name: name,
-            next_id: AtomicU64::new(1),
-            tools_cache: RwLock::new(None),
+            next_id: runtime_state.next_id,
+            tools_cache: runtime_state.tools_cache,
             session_manager: None,
             secrets: None,
             // TODO(ownership): unauthenticated constructor; user_id set properly via
@@ -143,7 +171,8 @@ impl McpClient {
             user_id: "<unset>".to_string(),
             server_config: None,
             custom_headers: HashMap::new(),
-            initialized: tokio::sync::OnceCell::new(),
+            initialized: runtime_state.initialized,
+            user_client_cache: Self::new_user_client_cache(),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::PlainNamed,
         }
@@ -174,21 +203,23 @@ impl McpClient {
             config.url.clone(),
             config.name.clone(),
         ));
+        let runtime_state = Self::new_runtime_state();
 
         Ok(Self {
             transport,
             server_url: config.url.clone(),
             server_name: config.name.clone(),
-            next_id: AtomicU64::new(1),
-            tools_cache: RwLock::new(None),
+            next_id: runtime_state.next_id,
+            tools_cache: runtime_state.tools_cache,
             session_manager: None,
             secrets: None,
             // TODO(ownership): unauthenticated constructor; user_id set properly via
             // create_client_from_config() for production paths
             user_id: "<unset>".to_string(),
             custom_headers: config.headers.clone(),
-            initialized: tokio::sync::OnceCell::new(),
+            initialized: runtime_state.initialized,
             server_config: Some(config),
+            user_client_cache: Self::new_user_client_cache(),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::FromConfig,
         })
@@ -203,25 +234,28 @@ impl McpClient {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         user_id: impl Into<String>,
     ) -> Self {
+        let user_id = user_id.into();
         let transport = Arc::new(
             HttpMcpTransport::new(config.url.clone(), config.name.clone())
-                .with_session_manager(session_manager.clone()),
+                .with_session_manager(session_manager.clone(), user_id.clone()),
         );
 
         let custom_headers = config.headers.clone();
+        let runtime_state = Self::new_runtime_state();
 
         Self {
             transport,
             server_url: config.url.clone(),
             server_name: config.name.clone(),
-            next_id: AtomicU64::new(1),
-            tools_cache: RwLock::new(None),
+            next_id: runtime_state.next_id,
+            tools_cache: runtime_state.tools_cache,
             session_manager: Some(session_manager),
             secrets: Some(secrets),
-            user_id: user_id.into(),
+            user_id: user_id.clone(),
             server_config: Some(config),
             custom_headers,
-            initialized: tokio::sync::OnceCell::new(),
+            initialized: runtime_state.initialized,
+            user_client_cache: Self::new_user_client_cache(),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::Authenticated,
         }
@@ -247,19 +281,21 @@ impl McpClient {
             .as_ref()
             .map(|c| c.headers.clone())
             .unwrap_or_default();
+        let runtime_state = Self::new_runtime_state();
 
         Self {
             transport,
             server_url: url,
             server_name: name,
-            next_id: AtomicU64::new(1),
-            tools_cache: RwLock::new(None),
+            next_id: runtime_state.next_id,
+            tools_cache: runtime_state.tools_cache,
             session_manager,
             secrets,
             user_id: user_id.into(),
             server_config,
             custom_headers,
-            initialized: tokio::sync::OnceCell::new(),
+            initialized: runtime_state.initialized,
+            user_client_cache: Self::new_user_client_cache(),
             #[cfg(test)]
             constructor_kind: McpClientConstructor::WithTransport,
         }
@@ -306,6 +342,89 @@ impl McpClient {
     #[cfg(test)]
     pub(crate) fn constructor_kind(&self) -> McpClientConstructor {
         self.constructor_kind
+    }
+
+    /// Create or retrieve a user-specific view of this client.
+    ///
+    /// HTTP transports keep per-user initialization, session, and tool-cache
+    /// state and are cached so repeated tool executions from the same user do
+    /// not re-run the initialize handshake. Stdio/UDS transports intentionally
+    /// share initialization, request IDs, and tool cache across user views
+    /// because they address one underlying server process; if a future stdio
+    /// MCP server exposes user-scoped capabilities, this sharing contract must
+    /// be revisited and moved to per-user `OnceCell`s/tool caches.
+    fn for_user(&self, user_id: impl Into<String>) -> Result<Arc<Self>, ToolError> {
+        let user_id = user_id.into();
+        if !is_valid_mcp_user_id(&user_id) {
+            return Err(ToolError::InvalidParameters(format!(
+                "Invalid MCP user_id '{user_id}': must be non-empty and must not contain path separators or control characters"
+            )));
+        }
+        let shares_runtime_state = self.shares_transport_runtime_state();
+        if !shares_runtime_state
+            && let Some(cached) = self
+                .user_client_cache
+                .lock()
+                .map_err(|_| {
+                    ToolError::ExecutionFailed("MCP user client cache poisoned".to_string())
+                })?
+                .get(&user_id)
+                .cloned()
+        {
+            return Ok(cached);
+        }
+        let transport: Arc<dyn McpTransport> = if let (Some(session_manager), Some(config)) =
+            (self.session_manager.as_ref(), self.server_config.as_ref())
+        {
+            if matches!(
+                config.effective_transport(),
+                crate::tools::mcp::config::EffectiveTransport::Http
+            ) {
+                Arc::new(
+                    HttpMcpTransport::new(self.server_url.clone(), self.server_name.clone())
+                        .with_session_manager(session_manager.clone(), user_id.clone()),
+                )
+            } else {
+                self.transport.clone()
+            }
+        } else {
+            self.transport.clone()
+        };
+        let runtime_state = if shares_runtime_state {
+            McpClientRuntimeState {
+                next_id: self.next_id.clone(),
+                tools_cache: self.tools_cache.clone(),
+                initialized: self.initialized.clone(),
+            }
+        } else {
+            Self::new_runtime_state()
+        };
+
+        let client = Arc::new(Self {
+            transport,
+            server_url: self.server_url.clone(),
+            server_name: self.server_name.clone(),
+            next_id: runtime_state.next_id,
+            tools_cache: runtime_state.tools_cache,
+            session_manager: self.session_manager.clone(),
+            secrets: self.secrets.clone(),
+            user_id: user_id.clone(),
+            server_config: self.server_config.clone(),
+            custom_headers: self.custom_headers.clone(),
+            initialized: runtime_state.initialized,
+            user_client_cache: Self::new_user_client_cache(),
+            #[cfg(test)]
+            constructor_kind: self.constructor_kind,
+        });
+        if !shares_runtime_state {
+            self.user_client_cache
+                .lock()
+                .map_err(|_| {
+                    ToolError::ExecutionFailed("MCP user client cache poisoned".to_string())
+                })?
+                .insert(user_id, Arc::clone(&client));
+        }
+        Ok(client)
     }
 
     /// Get the next request ID.
@@ -386,7 +505,9 @@ impl McpClient {
             }
         }
         if let Some(ref session_manager) = self.session_manager
-            && let Some(session_id) = session_manager.get_session_id(&self.server_name).await
+            && let Some(session_id) = session_manager
+                .get_session_id(&self.user_id, &self.server_name)
+                .await
         {
             headers.insert("Mcp-Session-Id".to_string(), session_id);
         }
@@ -399,9 +520,11 @@ impl McpClient {
     /// reports that the current session ID is no longer valid.
     async fn reinitialize_session(&self) -> Result<InitializeResult, ToolError> {
         if let Some(ref session_manager) = self.session_manager {
-            session_manager.terminate(&self.server_name).await;
             session_manager
-                .get_or_create(&self.server_name, &self.server_url)
+                .terminate(&self.user_id, &self.server_name)
+                .await;
+            session_manager
+                .get_or_create(&self.user_id, &self.server_name, &self.server_url)
                 .await;
         }
 
@@ -430,7 +553,9 @@ impl McpClient {
             })?;
 
         if let Some(ref session_manager) = self.session_manager {
-            session_manager.mark_initialized(&self.server_name).await;
+            session_manager
+                .mark_initialized(&self.user_id, &self.server_name)
+                .await;
         }
 
         let notification = McpRequest::initialized_notification();
@@ -546,7 +671,9 @@ impl McpClient {
             .initialized
             .get_or_try_init(|| async {
                 if let Some(ref session_manager) = self.session_manager
-                    && session_manager.is_initialized(&self.server_name).await
+                    && session_manager
+                        .is_initialized(&self.user_id, &self.server_name)
+                        .await
                 {
                     return Ok(InitializeResult::default());
                 }
@@ -683,25 +810,37 @@ impl McpClient {
     }
 }
 
-/// Clone the client, resetting the tools cache and initialization state.
-/// The cloned client shares the same transport and session manager, so
-/// re-initialization will short-circuit via the session manager check if
-/// the source was already initialized. The `next_id` counter is copied
-/// so that cloned clients continue with monotonically increasing IDs.
+/// Clone the client.
+///
+/// For shared-process transports such as stdio/UDS, the clone shares request
+/// IDs, initialization state, and tool cache because those all refer to the
+/// same underlying MCP session. For HTTP transports, the clone resets that
+/// runtime state because each user/session can require an independent
+/// handshake and tool discovery flow.
 impl Clone for McpClient {
     fn clone(&self) -> Self {
+        let runtime_state = if self.shares_transport_runtime_state() {
+            McpClientRuntimeState {
+                next_id: self.next_id.clone(),
+                tools_cache: self.tools_cache.clone(),
+                initialized: self.initialized.clone(),
+            }
+        } else {
+            Self::new_runtime_state()
+        };
         Self {
             transport: self.transport.clone(),
             server_url: self.server_url.clone(),
             server_name: self.server_name.clone(),
-            next_id: AtomicU64::new(self.next_id.load(Ordering::SeqCst)),
-            tools_cache: RwLock::new(None),
+            next_id: runtime_state.next_id,
+            tools_cache: runtime_state.tools_cache,
             session_manager: self.session_manager.clone(),
             secrets: self.secrets.clone(),
             user_id: self.user_id.clone(),
             server_config: self.server_config.clone(),
             custom_headers: self.custom_headers.clone(),
-            initialized: tokio::sync::OnceCell::new(),
+            initialized: runtime_state.initialized,
+            user_client_cache: self.user_client_cache.clone(),
             #[cfg(test)]
             constructor_kind: self.constructor_kind,
         }
@@ -715,6 +854,13 @@ fn extract_server_name(url: &str) -> String {
         .and_then(|u| u.host_str().map(|h| h.to_string()))
         .unwrap_or_else(|| "unknown".to_string())
         .replace('.', "_")
+}
+
+fn is_valid_mcp_user_id(user_id: &str) -> bool {
+    !user_id.is_empty()
+        && !user_id
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control())
 }
 
 /// Build the canonical registry identifier for an MCP tool.
@@ -782,7 +928,7 @@ impl Tool for McpToolWrapper {
     async fn execute(
         &self,
         params: serde_json::Value,
-        _ctx: &JobContext,
+        ctx: &JobContext,
     ) -> Result<ToolOutput, ToolError> {
         let start = std::time::Instant::now();
 
@@ -791,7 +937,8 @@ impl Tool for McpToolWrapper {
         // explicit nulls for fields that should simply be absent.
         let params = strip_top_level_nulls(params);
 
-        let result = self.client.call_tool(&self.tool.name, params).await?;
+        let client = self.client.for_user(&ctx.user_id)?;
+        let result = client.call_tool(&self.tool.name, params).await?;
         let content: String = result
             .content
             .iter()
@@ -951,7 +1098,7 @@ mod tests {
         assert_eq!(cloned.server_url(), "http://localhost:5555");
         assert_eq!(cloned.server_name(), "cloned_server");
         assert_eq!(cloned.user_id, "<unset>");
-        assert_eq!(cloned.next_id.load(Ordering::SeqCst), 3);
+        assert_eq!(cloned.next_id.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1059,6 +1206,7 @@ mod tests {
         supports_http: bool,
         responses: std::sync::Mutex<Vec<McpResponse>>,
         recorded_headers: std::sync::Mutex<Vec<HashMap<String, String>>>,
+        recorded_requests: std::sync::Mutex<Vec<McpRequest>>,
     }
 
     impl MockTransport {
@@ -1067,10 +1215,14 @@ mod tests {
                 supports_http,
                 responses: std::sync::Mutex::new(responses),
                 recorded_headers: std::sync::Mutex::new(Vec::new()),
+                recorded_requests: std::sync::Mutex::new(Vec::new()),
             }
         }
         fn recorded_headers(&self) -> Vec<HashMap<String, String>> {
             self.recorded_headers.lock().unwrap().clone()
+        }
+        fn recorded_requests(&self) -> Vec<McpRequest> {
+            self.recorded_requests.lock().unwrap().clone()
         }
     }
 
@@ -1078,10 +1230,11 @@ mod tests {
     impl McpTransport for MockTransport {
         async fn send(
             &self,
-            _request: &McpRequest,
+            request: &McpRequest,
             headers: &HashMap<String, String>,
         ) -> Result<McpResponse, ToolError> {
             self.recorded_headers.lock().unwrap().push(headers.clone());
+            self.recorded_requests.lock().unwrap().push(request.clone());
             let mut responses = self.responses.lock().unwrap();
             if responses.is_empty() {
                 return Err(ToolError::ExternalService(
@@ -1244,6 +1397,103 @@ mod tests {
         let result2 = client.initialize().await;
         assert!(result2.is_ok());
         assert_eq!(transport.recorded_headers().len(), 2); // no additional sends
+    }
+
+    #[tokio::test]
+    async fn test_stdio_for_user_shares_initialize_cache_and_request_ids() {
+        let init_response = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Some(1),
+            result: Some(serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "serverInfo": {"name": "test", "version": "1.0"}
+            })),
+            error: None,
+        };
+        let notification_ack = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: None,
+            result: None,
+            error: None,
+        };
+        let list_response = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Some(2),
+            result: Some(serde_json::json!({"tools": []})),
+            error: None,
+        };
+        let call_response = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Some(3),
+            result: Some(serde_json::json!({
+                "content": [{"type": "text", "text": "pong"}],
+                "is_error": false
+            })),
+            error: None,
+        };
+        let transport = Arc::new(MockTransport::new(
+            false,
+            vec![
+                init_response,
+                notification_ack,
+                list_response,
+                call_response,
+            ],
+        ));
+        let client = McpClient::new_with_transport(
+            "test-stdio",
+            transport.clone(),
+            None,
+            None,
+            "default",
+            None,
+        );
+        let user_a = client.for_user("user-a").expect("valid user-a");
+        let user_b = client.for_user("user-b").expect("valid user-b");
+
+        assert!(user_a.list_tools().await.is_ok());
+
+        let result = user_b
+            .call_tool("echo", serde_json::json!({"input": "hello"}))
+            .await
+            .expect("stdio user-b call should reuse shared runtime state");
+        assert!(!result.is_error);
+        assert_eq!(result.content[0].as_text(), Some("pong"));
+
+        let requests = transport.recorded_requests();
+        let methods: Vec<_> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call"
+            ]
+        );
+        assert_eq!(requests[0].id, Some(1));
+        assert_eq!(requests[2].id, Some(2));
+        assert_eq!(requests[3].id, Some(3));
+    }
+
+    #[test]
+    fn test_for_user_rejects_invalid_user_ids() {
+        let client = McpClient::new("http://localhost:8080");
+
+        for user_id in ["", "team/user", "team\\user", "team\nuser"] {
+            let error = match client.for_user(user_id) {
+                Ok(_) => panic!("invalid user id should be rejected"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("Invalid MCP user_id"),
+                "error should identify invalid user_id: {error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1484,6 +1734,181 @@ mod tests {
         };
         let approval = wrapper.requires_approval(&serde_json::json!({}));
         assert_eq!(approval, ApprovalRequirement::Never);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_tool_wrapper_uses_runtime_user_for_execution() {
+        use crate::secrets::{
+            CreateSecretParams, InMemorySecretsStore, SecretsCrypto, SecretsStore,
+        };
+        use crate::testing::credentials::TEST_CRYPTO_KEY;
+
+        let key = secrecy::SecretString::from(TEST_CRYPTO_KEY.to_string());
+        let crypto = Arc::new(SecretsCrypto::new(key).expect("test crypto"));
+        let secrets: Arc<dyn SecretsStore + Send + Sync> =
+            Arc::new(InMemorySecretsStore::new(crypto));
+
+        let config = McpServerConfig::new("runtime-user", "http://localhost:8080");
+        secrets
+            .create(
+                "user-a",
+                CreateSecretParams::new(config.token_secret_name(), "token-user-a"),
+            )
+            .await
+            .expect("store user-a token");
+        secrets
+            .create(
+                "user-b",
+                CreateSecretParams::new(config.token_secret_name(), "token-user-b"),
+            )
+            .await
+            .expect("store user-b token");
+
+        let init_response = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Some(1),
+            result: Some(serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "serverInfo": {"name": "test", "version": "1.0"}
+            })),
+            error: None,
+        };
+        let notification_ack = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: None,
+            result: None,
+            error: None,
+        };
+        let call_response = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Some(2),
+            result: Some(serde_json::json!({
+                "content": [{"type": "text", "text": "done"}],
+                "is_error": false
+            })),
+            error: None,
+        };
+        let transport = Arc::new(MockTransport::new(
+            false,
+            vec![init_response, notification_ack, call_response],
+        ));
+        let client = Arc::new(McpClient::new_with_transport(
+            "runtime-user",
+            transport.clone(),
+            None,
+            Some(Arc::clone(&secrets)),
+            "user-a",
+            Some(config),
+        ));
+        let wrapper = McpToolWrapper {
+            tool: make_test_mcp_tool(false),
+            prefixed_name: "runtime_user_do_thing".to_string(),
+            provider_extension: "runtime_user".to_string(),
+            client,
+        };
+        let ctx = JobContext::with_user("user-b", "Test", "Runtime user auth");
+
+        let output = wrapper
+            .execute(serde_json::json!({"input": "hello"}), &ctx)
+            .await
+            .expect("wrapper execute should succeed");
+        assert_eq!(output.result, serde_json::Value::String("done".to_string()));
+
+        let headers = transport.recorded_headers();
+        assert!(
+            headers.iter().all(|h| {
+                h.get("Authorization")
+                    .is_some_and(|v| v == "Bearer token-user-b")
+            }),
+            "wrapper must use the runtime user's token, not the activation-time user"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mcp_tool_wrapper_reuses_http_user_client_between_calls() {
+        let init_response = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Some(1),
+            result: Some(serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "serverInfo": {"name": "test", "version": "1.0"}
+            })),
+            error: None,
+        };
+        let notification_ack = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: None,
+            result: None,
+            error: None,
+        };
+        let call_response_1 = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Some(2),
+            result: Some(serde_json::json!({
+                "content": [{"type": "text", "text": "first"}],
+                "is_error": false
+            })),
+            error: None,
+        };
+        let call_response_2 = McpResponse {
+            jsonrpc: "2.0".to_string(),
+            id: Some(3),
+            result: Some(serde_json::json!({
+                "content": [{"type": "text", "text": "second"}],
+                "is_error": false
+            })),
+            error: None,
+        };
+        let transport = Arc::new(MockTransport::new(
+            true,
+            vec![
+                init_response,
+                notification_ack,
+                call_response_1,
+                call_response_2,
+            ],
+        ));
+        let client = Arc::new(McpClient::new_with_transport(
+            "runtime-user",
+            transport.clone(),
+            None,
+            None,
+            "activation-user",
+            None,
+        ));
+        let wrapper = McpToolWrapper {
+            tool: make_test_mcp_tool(false),
+            prefixed_name: "runtime_user_do_thing".to_string(),
+            provider_extension: "runtime_user".to_string(),
+            client,
+        };
+        let ctx = JobContext::with_user("user-b", "Test", "Runtime user auth");
+
+        wrapper
+            .execute(serde_json::json!({"input": "hello"}), &ctx)
+            .await
+            .expect("first call should initialize and execute");
+        wrapper
+            .execute(serde_json::json!({"input": "again"}), &ctx)
+            .await
+            .expect("second call should reuse initialized user client");
+
+        let methods: Vec<_> = transport
+            .recorded_requests()
+            .iter()
+            .map(|request| request.method.clone())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "initialize",
+                "notifications/initialized",
+                "tools/call",
+                "tools/call"
+            ]
+        );
     }
 
     // ── mcp_tool_id canonicalization ──────────────────────────────────────
