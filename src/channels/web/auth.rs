@@ -849,17 +849,20 @@ async fn validate_oidc_jwt(oidc: &OidcState, jwt: &str) -> Result<String, OidcEr
     validation.insecure_disable_signature_validation();
 
     // Build the set of required claims. `exp` is required by default.
-    // When issuer/audience are configured, require their presence in the
-    // JWT — not just mismatch rejection — to prevent tokens that omit
-    // these claims entirely from passing validation.
+    // When issuer is configured, require its presence in the JWT.
     let mut required = vec!["exp".to_string()];
     if let Some(ref iss) = oidc.config.issuer {
         validation.set_issuer(&[iss]);
         required.push("iss".to_string());
     }
     if let Some(ref aud) = oidc.config.audience {
+        // Validate `aud` when present in the JWT, but do not require it.
+        // AWS ALB re-signs OIDC user-info into its own JWT (`x-amzn-oidc-data`)
+        // which omits the `aud` claim. Google Cloud IAP and Azure Front Door
+        // exhibit similar behavior. Making `aud` required rejects all tokens
+        // from these proxies even though the upstream IdP already validated
+        // the audience during the original OIDC authorization flow.
         validation.set_audience(&[aud]);
-        required.push("aud".to_string());
     } else {
         validation.validate_aud = false;
     }
@@ -2310,9 +2313,14 @@ mod tests {
     /// Audience configured but JWT omits `aud` entirely → rejected.
     ///
     /// We add `aud` to `required_spec_claims` when configured, so a JWT
-    /// missing the claim entirely is now rejected (not just mismatches).
+    /// When `GATEWAY_OIDC_AUDIENCE` is configured but the JWT omits `aud`,
+    /// validation should still succeed. AWS ALB, Google Cloud IAP, and
+    /// Azure Front Door re-sign OIDC tokens and strip the `aud` claim.
+    /// The upstream IdP already validated the audience during the OIDC
+    /// authorization flow, so requiring it in the re-signed JWT adds no
+    /// security value and breaks these common deployment topologies.
     #[tokio::test]
-    async fn test_oidc_audience_configured_but_missing_in_jwt_rejected() {
+    async fn test_oidc_audience_configured_but_missing_in_jwt_accepted() {
         let mut config = test_oidc_config();
         config.audience = Some("my-client-id".to_string());
         let oidc = test_oidc_state_with_config(config).await;
@@ -2322,8 +2330,8 @@ mod tests {
         );
         let result = validate_oidc_jwt(&oidc, &jwt).await;
         assert!(
-            result.is_err(),
-            "missing aud should be rejected when audience is configured"
+            result.is_ok(),
+            "missing aud should be accepted — OIDC-proxying load balancers strip the claim"
         );
     }
 
