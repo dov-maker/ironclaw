@@ -245,8 +245,14 @@ pub enum KeySource {
     Keychain,
     /// User provides via SECRETS_MASTER_KEY env var.
     Env,
+    /// Auto-generated key stored in `~/.ironclaw/master.key` file
+    /// (fallback when OS keychain is unavailable).
+    File,
     /// Not configured (secrets features disabled).
+    /// `#[serde(other)]` ensures unknown variants (e.g. `"file"` read by
+    /// an older binary) gracefully degrade instead of failing to deserialize.
     #[default]
+    #[serde(other)]
     None,
 }
 
