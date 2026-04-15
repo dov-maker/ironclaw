@@ -175,6 +175,13 @@ impl Tool for ImageAnalyzeTool {
 
         Ok(ToolOutput::text(analysis, start.elapsed()))
     }
+
+    fn is_concurrent_safe(&self, _params: &serde_json::Value) -> bool {
+        // Sends HTTP POST to a vision API — concurrent calls amplify
+        // external API cost and can hit provider rate limits. Rate limiting
+        // alone doesn't prevent cost spikes from batch parallelism.
+        false
+    }
 }
 
 #[cfg(test)]

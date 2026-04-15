@@ -1039,6 +1039,22 @@ impl Tool for HttpTool {
     fn rate_limit_config(&self) -> Option<crate::tools::tool::ToolRateLimitConfig> {
         Some(crate::tools::tool::ToolRateLimitConfig::new(30, 500))
     }
+
+    fn is_concurrent_safe(&self, params: &serde_json::Value) -> bool {
+        // save_to writes response bytes to disk — not concurrent-safe regardless of method.
+        if params.get("save_to").is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+        // Known edge cases NOT handled:
+        //  - GET-with-body (RFC 9110 §9.3.1 allows it; some APIs treat as mutating)
+        //  - GET→Set-Cookie-dependent-GET chains (stateful sequence)
+        // These are rare in practice and cannot be reliably detected at
+        // classification time without inspecting the remote server's semantics.
+        let method = params["method"].as_str().unwrap_or("GET");
+        method.eq_ignore_ascii_case("GET")
+            || method.eq_ignore_ascii_case("HEAD")
+            || method.eq_ignore_ascii_case("OPTIONS")
+    }
 }
 
 #[cfg(test)]
@@ -1738,5 +1754,101 @@ mod tests {
         // Host has NO registered credentials, so LLM-provided auth headers are fine
         let cred_host = "api.example.com";
         assert!(!registry.has_credentials_for_host(cred_host));
+    }
+
+    // -----------------------------------------------------------------------
+    // is_concurrent_safe() — parameter-dependent concurrency classification
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_concurrent_safe_get_explicit() {
+        let tool = HttpTool::new();
+        assert!(tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com",
+            "method": "GET"
+        })));
+    }
+
+    #[test]
+    fn test_concurrent_safe_get_default_method() {
+        let tool = HttpTool::new();
+        // Missing "method" defaults to GET -> concurrent-safe
+        assert!(tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com"
+        })));
+    }
+
+    #[test]
+    fn test_concurrent_safe_head() {
+        let tool = HttpTool::new();
+        assert!(tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com",
+            "method": "HEAD"
+        })));
+    }
+
+    #[test]
+    fn test_concurrent_safe_options() {
+        let tool = HttpTool::new();
+        assert!(tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com",
+            "method": "OPTIONS"
+        })));
+    }
+
+    #[test]
+    fn test_concurrent_safe_get_lowercase() {
+        let tool = HttpTool::new();
+        assert!(tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com",
+            "method": "get"
+        })));
+    }
+
+    #[test]
+    fn test_not_concurrent_safe_get_with_save_to() {
+        let tool = HttpTool::new();
+        assert!(!tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com/file.bin",
+            "method": "GET",
+            "save_to": "/tmp/file.bin"
+        })));
+    }
+
+    #[test]
+    fn test_not_concurrent_safe_post() {
+        let tool = HttpTool::new();
+        assert!(!tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com",
+            "method": "POST",
+            "body": {"key": "value"}
+        })));
+    }
+
+    #[test]
+    fn test_not_concurrent_safe_put() {
+        let tool = HttpTool::new();
+        assert!(!tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com",
+            "method": "PUT"
+        })));
+    }
+
+    #[test]
+    fn test_not_concurrent_safe_delete() {
+        let tool = HttpTool::new();
+        assert!(!tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com",
+            "method": "DELETE"
+        })));
+    }
+
+    #[test]
+    fn test_not_concurrent_safe_patch() {
+        let tool = HttpTool::new();
+        assert!(!tool.is_concurrent_safe(&serde_json::json!({
+            "url": "https://example.com",
+            "method": "PATCH"
+        })));
     }
 }
