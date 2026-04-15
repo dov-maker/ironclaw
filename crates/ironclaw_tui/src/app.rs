@@ -31,17 +31,19 @@ use crate::input::{InputAction, map_key};
 use crate::layout::TuiLayout;
 use crate::widgets::approval::{ApprovalAction, ApprovalWidget};
 use crate::widgets::command_palette::CommandPaletteWidget;
+use crate::widgets::conversation::ConversationWidget;
 use crate::widgets::help_overlay::HelpOverlayWidget;
 use crate::widgets::logs::LogsWidget;
 use crate::widgets::model_picker::{ModelPickerState, ModelPickerWidget};
 use crate::widgets::registry::{BuiltinWidgets, create_default_widgets};
-use crate::widgets::thread_list::engine_thread_index_at;
 use crate::widgets::thread_picker::ThreadPickerWidget;
 use crate::widgets::{
     ActiveTab, AppState, ApprovalRequest, ChatMessage, ContextPressureInfo, CostGuardInfo,
-    EngineThreadInfo, JobInfo, JobStatus, MessageRole, RoutineInfo, SandboxInfo, ScreenSnapshot,
-    SecretsInfo, SelectionPoint, SkillCategory, TextSelection, ThreadStatus, Toast, ToastKind,
-    ToolActivity, ToolCategory, ToolDetailModal, ToolStatus, TuiWidget, TurnCostSummary,
+    DashboardPanel, DashboardPanelModal, EngineThreadInfo, IdentityFileModal, JobInfo, JobStatus,
+    MemoryEntry, MessageRole, PendingThreadHistory, PlanState, PlanStatus, PlanStep,
+    PlanStepStatus, RoutineInfo, SandboxInfo, ScreenSnapshot, SecretsInfo, SelectionPoint,
+    SkillCategory, TextSelection, ThreadStatus, Toast, ToastKind, ToolActivity, ToolCategory,
+    ToolDetailModal, ToolStatus, TuiWidget, TurnCostSummary,
 };
 
 /// Handle returned when the TUI is started. The main crate uses this to
@@ -72,14 +74,23 @@ pub struct TuiAppConfig {
     pub memory_count: usize,
     /// Identity files loaded at startup (e.g. "AGENTS.md", "SOUL.md").
     pub identity_files: Vec<String>,
+    /// Identity file contents: (filename, content).
+    pub identity_file_contents: Vec<(String, String)>,
+    /// Memory entries for the Learnings panel: (path, snippet, updated_at).
+    pub memory_entries: Vec<MemoryEntry>,
     /// Best-effort model list for the `/model` picker.
     pub available_models: Vec<String>,
+    /// Settings snapshot for the Settings tab.
+    pub settings: Vec<crate::widgets::SettingEntry>,
 }
 
 /// Start the TUI application. Returns a handle for bi-directional communication.
 ///
 /// The TUI runs in a dedicated OS thread because crossterm raw mode requires
 /// exclusive stdin access.
+const DEFAULT_THINKING_STATUS: &str = "Thinking...";
+const THREAD_HISTORY_STATUS: &str = "Loading thread...";
+
 pub fn start_tui(config: TuiAppConfig) -> TuiAppHandle {
     let (event_tx, event_rx) = mpsc::channel::<TuiEvent>(256);
     let (msg_tx, msg_rx) = mpsc::channel::<TuiUserMessage>(32);
@@ -139,14 +150,21 @@ async fn run_tui(
     let mut state = AppState {
         version: config.version,
         model: config.model,
-        sidebar_visible: config.layout.sidebar.visible,
         context_window: config.context_window,
         welcome_tools: config.tools,
         welcome_skills: config.skills,
         workspace_path: config.workspace_path,
         memory_count: config.memory_count,
         identity_files: config.identity_files,
+        identity_file_contents: config.identity_file_contents,
+        memory_entries: config.memory_entries,
         model_picker: ModelPickerState::with_models(config.available_models),
+        settings: {
+            let mut state = crate::widgets::SettingsState::default();
+            state.set_entries(config.settings);
+            state
+        },
+        work_sidebar_visible: config.layout.conversation.show_work_sidebar,
         ..AppState::default()
     };
 
@@ -183,7 +201,7 @@ async fn run_tui(
                     kind: MouseEventKind::ScrollUp,
                     ..
                 }))) => {
-                    if poll_tx.send(TuiEvent::MouseScroll(-1)).await.is_err() {
+                    if poll_tx.send(TuiEvent::MouseScroll(-3)).await.is_err() {
                         break;
                     }
                 }
@@ -191,7 +209,7 @@ async fn run_tui(
                     kind: MouseEventKind::ScrollDown,
                     ..
                 }))) => {
-                    if poll_tx.send(TuiEvent::MouseScroll(1)).await.is_err() {
+                    if poll_tx.send(TuiEvent::MouseScroll(3)).await.is_err() {
                         break;
                     }
                 }
@@ -260,13 +278,38 @@ async fn run_tui(
         // Wait for event
         tokio::select! {
             _ = tick_interval.tick() => {
-                // Tick — just triggers a re-render
+                // Tick state is advanced in handle_event(TuiEvent::Tick).
             }
             event = event_rx.recv() => {
                 let Some(event) = event else {
                     break; // Channel closed
                 };
-                handle_event(event, &mut state, &mut widgets, &msg_tx, &layout).await;
+
+                // Drain pending events before re-rendering so burst sequences
+                // (for example ToolStarted+ToolResult+ToolCompleted) are
+                // processed in one batch. Consecutive MouseScroll events are
+                // coalesced so reversing direction takes effect immediately.
+                let mut pending = vec![event];
+                while let Ok(e) = event_rx.try_recv() {
+                    pending.push(e);
+                }
+                let mut coalesced: Vec<TuiEvent> = Vec::with_capacity(pending.len());
+                for ev in pending {
+                    if let TuiEvent::MouseScroll(delta) = &ev
+                        && let Some(TuiEvent::MouseScroll(prev)) = coalesced.last_mut()
+                    {
+                        *prev += delta;
+                        continue;
+                    }
+                    coalesced.push(ev);
+                }
+                // Drop scroll events that netted to zero
+                for ev in coalesced {
+                    if let TuiEvent::MouseScroll(0) = ev {
+                        continue;
+                    }
+                    handle_event(ev, &mut state, &mut widgets, &msg_tx, &layout).await;
+                }
             }
         }
 
@@ -293,11 +336,11 @@ fn count_search_matches(messages: &[ChatMessage], query: &str) -> usize {
     if query.is_empty() {
         return 0;
     }
-    let query_lower = query.to_lowercase();
+    let query_lower = query.to_ascii_lowercase();
     messages
         .iter()
         .map(|m| {
-            let content_lower = m.content.to_lowercase();
+            let content_lower = m.content.to_ascii_lowercase();
             content_lower.matches(&query_lower).count()
         })
         .sum()
@@ -323,7 +366,40 @@ fn update_local_thread_scope_after_submit(state: &mut AppState, text: &str) {
         || trimmed.eq_ignore_ascii_case("/thread new")
     {
         state.current_thread_id = None;
+        state.pending_thread_history = None;
     }
+}
+
+fn begin_thread_history_switch(state: &mut AppState, thread_id: String) {
+    state.current_thread_id = Some(thread_id.clone());
+    state.pending_thread_history = Some(PendingThreadHistory {
+        thread_id,
+        requested_at: chrono::Utc::now(),
+    });
+    state.status_text = THREAD_HISTORY_STATUS.to_string();
+    state.is_streaming = false;
+    state.active_tools.clear();
+    state.recent_tools.clear();
+    state.orphaned_previews.clear();
+    state.tool_summary_expanded = false;
+    state.suggestions.clear();
+}
+
+fn is_thread_switch_ack_for_current_thread(state: &AppState, content: &str) -> bool {
+    let Some(thread_id) = content
+        .trim()
+        .strip_prefix("Switched to thread ")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+
+    state
+        .pending_thread_history
+        .as_ref()
+        .is_some_and(|pending| pending.thread_id == thread_id)
+        || state.current_thread_id.as_deref() == Some(thread_id)
 }
 
 fn parse_engine_thread_timestamp(
@@ -364,8 +440,15 @@ async fn handle_event(
             let approval_active = state.pending_approval.is_some();
             let help_active = state.help_visible;
             let tool_detail_active = state.tool_detail_modal.is_some();
+            let dashboard_panel_active = state.expanded_dashboard_panel.is_some();
+            let identity_file_active = state.identity_file_modal.is_some();
 
-            if !approval_active && !help_active && !tool_detail_active {
+            if !approval_active
+                && !help_active
+                && !tool_detail_active
+                && !dashboard_panel_active
+                && !identity_file_active
+            {
                 widgets.input_box.insert_text(&text);
 
                 if state.history_index.is_some() {
@@ -384,6 +467,10 @@ async fn handle_event(
             }
         }
         TuiEvent::Key(key) => {
+            if handle_settings_key(key, state, msg_tx).await {
+                return;
+            }
+
             let action = resolve_key_action(key, state, widgets);
 
             match action {
@@ -414,6 +501,12 @@ async fn handle_event(
                         state.history_draft.clear();
                         // Clear follow-up suggestions from previous turn
                         state.suggestions.clear();
+                        // Clear terminal plan state
+                        if let Some(ref plan) = state.plan_state
+                            && plan.is_terminal()
+                        {
+                            state.plan_state = None;
+                        }
                         // Build display content with attachment labels
                         let display_content = if attachments.is_empty() {
                             trimmed.clone()
@@ -433,8 +526,9 @@ async fn handle_event(
                             timestamp: chrono::Utc::now(),
                             cost_summary: None,
                         });
-                        state.scroll_offset = 0;
                         state.pinned_to_bottom = true;
+                        state.status_text = DEFAULT_THINKING_STATUS.to_string();
+                        state.is_streaming = false;
                         if let Some(model) = selected_model {
                             state.model = model;
                         }
@@ -456,19 +550,31 @@ async fn handle_event(
                     let _ = msg_tx.send(TuiUserMessage::text_only("/quit")).await;
                     state.should_quit = true;
                 }
-                InputAction::ToggleSidebar => {
-                    state.sidebar_visible = !state.sidebar_visible;
+                InputAction::ToggleDashboard => {
+                    state.active_tab = match state.active_tab {
+                        ActiveTab::Dashboard => ActiveTab::Conversation,
+                        _ => ActiveTab::Dashboard,
+                    };
+                }
+                InputAction::ToggleWorkSidebar => {
+                    state.work_sidebar_visible = !state.work_sidebar_visible;
                 }
                 InputAction::ToggleLogs => {
                     state.active_tab = match state.active_tab {
-                        ActiveTab::Conversation => ActiveTab::Logs,
-                        ActiveTab::Logs => ActiveTab::Conversation,
+                        ActiveTab::Conversation => ActiveTab::Dashboard,
+                        ActiveTab::Dashboard => ActiveTab::Logs,
+                        ActiveTab::Logs => ActiveTab::Settings,
+                        ActiveTab::Settings => ActiveTab::Conversation,
                     };
                 }
                 InputAction::ScrollUp => match state.active_tab {
                     ActiveTab::Conversation => {
                         let page = state.conversation_height.max(2).saturating_sub(2) as i16;
-                        widgets.conversation.scroll(state, -page);
+                        ConversationWidget::scroll(state, -page);
+                    }
+                    ActiveTab::Dashboard => {}
+                    ActiveTab::Settings => {
+                        state.settings.page(-1);
                     }
                     ActiveTab::Logs => {
                         LogsWidget::scroll(state, -5);
@@ -477,14 +583,17 @@ async fn handle_event(
                 InputAction::ScrollDown => match state.active_tab {
                     ActiveTab::Conversation => {
                         let page = state.conversation_height.max(2).saturating_sub(2) as i16;
-                        widgets.conversation.scroll(state, page);
+                        ConversationWidget::scroll(state, page);
+                    }
+                    ActiveTab::Dashboard => {}
+                    ActiveTab::Settings => {
+                        state.settings.page(1);
                     }
                     ActiveTab::Logs => {
                         LogsWidget::scroll(state, 5);
                     }
                 },
                 InputAction::ScrollToBottom => {
-                    state.scroll_offset = 0;
                     state.pinned_to_bottom = true;
                 }
                 InputAction::Interrupt => {
@@ -631,7 +740,6 @@ async fn handle_event(
                                 timestamp: chrono::Utc::now(),
                                 cost_summary: None,
                             });
-                            state.scroll_offset = 0;
                             state.pinned_to_bottom = true;
 
                             if let Some(model) = command.strip_prefix("/model ") {
@@ -685,7 +793,6 @@ async fn handle_event(
                                         timestamp: chrono::Utc::now(),
                                         cost_summary: None,
                                     });
-                                    state.scroll_offset = 0;
                                     state.pinned_to_bottom = true;
 
                                     update_local_thread_scope_after_submit(state, &command);
@@ -775,18 +882,21 @@ async fn handle_event(
                     state.help_visible = !state.help_visible;
                 }
                 InputAction::ExpandTool => {
-                    // Show the most recent tool with a result preview
-                    if let Some(tool) = state
+                    // Toggle inline expansion of the most recent tool with output.
+                    // If any tool is expanded, collapse it first. Otherwise expand
+                    // the most recent tool that has a result preview.
+                    let any_expanded = state.recent_tools.iter().any(|t| t.expanded);
+                    if any_expanded {
+                        for tool in &mut state.recent_tools {
+                            tool.expanded = false;
+                        }
+                    } else if let Some(tool) = state
                         .recent_tools
-                        .iter()
+                        .iter_mut()
                         .rev()
                         .find(|t| t.result_preview.is_some())
                     {
-                        state.tool_detail_modal = Some(ToolDetailModal {
-                            tool_name: tool.name.clone(),
-                            content: tool.result_preview.clone().unwrap_or_default(),
-                            scroll: 0,
-                        });
+                        tool.expanded = true;
                     }
                 }
                 InputAction::ToolDetailClose => {
@@ -800,6 +910,32 @@ async fn handle_event(
                 InputAction::ToolDetailScrollDown => {
                     if let Some(ref mut modal) = state.tool_detail_modal {
                         modal.scroll = modal.scroll.saturating_sub(5);
+                    }
+                }
+                InputAction::DashboardPanelClose => {
+                    state.expanded_dashboard_panel = None;
+                }
+                InputAction::DashboardPanelScrollUp => {
+                    if let Some(ref mut modal) = state.expanded_dashboard_panel {
+                        modal.scroll = modal.scroll.saturating_add(3);
+                    }
+                }
+                InputAction::DashboardPanelScrollDown => {
+                    if let Some(ref mut modal) = state.expanded_dashboard_panel {
+                        modal.scroll = modal.scroll.saturating_sub(3);
+                    }
+                }
+                InputAction::IdentityFileClose => {
+                    state.identity_file_modal = None;
+                }
+                InputAction::IdentityFileScrollUp => {
+                    if let Some(ref mut modal) = state.identity_file_modal {
+                        modal.scroll = modal.scroll.saturating_add(3);
+                    }
+                }
+                InputAction::IdentityFileScrollDown => {
+                    if let Some(ref mut modal) = state.identity_file_modal {
+                        modal.scroll = modal.scroll.saturating_sub(3);
                     }
                 }
                 InputAction::LogFilter(level) => {
@@ -834,7 +970,7 @@ async fn handle_event(
                         let _ = msg_tx
                             .send(TuiUserMessage::text_only(cmd).with_thread_id(None))
                             .await;
-                        state.current_thread_id = Some(id.to_string());
+                        begin_thread_history_switch(state, id.to_string());
                     }
                     state.pending_thread_picker = None;
                 }
@@ -884,7 +1020,7 @@ async fn handle_event(
         }
 
         TuiEvent::MouseClick { column, row } => {
-            handle_mouse_click(column, row, state, msg_tx, layout).await;
+            handle_mouse_click(column, row, state, msg_tx, layout, &widgets.conversation).await;
         }
 
         TuiEvent::MouseDrag { column, row } => {
@@ -896,11 +1032,25 @@ async fn handle_event(
         }
 
         TuiEvent::MouseScroll(delta) => {
-            if let Some(ref mut modal) = state.tool_detail_modal {
+            if let Some(ref mut modal) = state.identity_file_modal {
                 if delta < 0 {
                     modal.scroll = modal.scroll.saturating_add(delta.unsigned_abs());
                 } else {
                     modal.scroll = modal.scroll.saturating_sub(delta as u16);
+                }
+            } else if let Some(ref mut modal) = state.expanded_dashboard_panel {
+                if delta < 0 {
+                    modal.scroll = modal.scroll.saturating_add(delta.unsigned_abs());
+                } else {
+                    modal.scroll = modal.scroll.saturating_sub(delta as u16);
+                }
+            } else if let Some(ref mut modal) = state.tool_detail_modal {
+                if delta < 0 {
+                    // Scroll up — show earlier content (decrease Paragraph offset)
+                    modal.scroll = modal.scroll.saturating_sub(delta.unsigned_abs());
+                } else {
+                    // Scroll down — show later content (increase Paragraph offset)
+                    modal.scroll = modal.scroll.saturating_add(delta as u16);
                 }
             } else if let Some(ref mut picker) = state.pending_thread_picker {
                 if delta < 0 {
@@ -922,7 +1072,11 @@ async fn handle_event(
             } else if !state.help_visible {
                 match state.active_tab {
                     ActiveTab::Conversation => {
-                        widgets.conversation.scroll(state, delta);
+                        ConversationWidget::scroll(state, delta);
+                    }
+                    ActiveTab::Dashboard => {}
+                    ActiveTab::Settings => {
+                        state.settings.move_selection(delta as isize);
                     }
                     ActiveTab::Logs => {
                         LogsWidget::scroll(state, delta);
@@ -931,12 +1085,64 @@ async fn handle_event(
             }
         }
 
+        TuiEvent::SkillActivated { skill_names } => {
+            for name in skill_names {
+                if !state.activated_skills.contains(&name) {
+                    state.activated_skills.push(name);
+                }
+            }
+        }
+
+        TuiEvent::UpdateDashboard(data) => {
+            state.dashboard = *data;
+        }
+
+        TuiEvent::MemoryEntries(entries) => {
+            state.memory_entries = entries;
+        }
+
+        TuiEvent::PlanUpdate {
+            plan_id,
+            title,
+            status,
+            steps,
+            mission_id,
+            ..
+        } => {
+            if steps.is_empty() {
+                state.plan_state = None;
+                return;
+            }
+            let plan_status = PlanStatus::parse_status(&status);
+            let plan_steps = steps
+                .into_iter()
+                .map(|s| PlanStep {
+                    index: s.index,
+                    title: s.title,
+                    status: PlanStepStatus::parse_status(&s.status),
+                    result: s.result,
+                })
+                .collect();
+            state.plan_state = Some(PlanState {
+                plan_id,
+                title,
+                status: plan_status,
+                steps: plan_steps,
+                mission_id,
+                updated_at: chrono::Utc::now(),
+            });
+        }
+
         TuiEvent::Resize(_, _) => {
             // Terminal will re-render on next frame
         }
 
         TuiEvent::Tick => {
             state.tick_count = state.tick_count.wrapping_add(1);
+            // Advance welcome animation (saturates at u16::MAX)
+            if state.messages.is_empty() && state.welcome_reveal_frame < u16::MAX {
+                state.welcome_reveal_frame = state.welcome_reveal_frame.saturating_add(1);
+            }
         }
 
         TuiEvent::Thinking(msg) => {
@@ -948,6 +1154,7 @@ async fn handle_event(
             detail,
             call_id,
         } => {
+            state.tool_summary_expanded = false;
             state.status_text = match &detail {
                 Some(d) => format!("Running {name}: {d}"),
                 None => format!("Running {name}..."),
@@ -960,13 +1167,14 @@ async fn handle_event(
                 status: ToolStatus::Running,
                 detail,
                 result_preview: None,
+                expanded: false,
             });
         }
 
         TuiEvent::ToolCompleted {
             name,
             success,
-            error: _,
+            error,
             call_id,
         } => {
             // Move from active to recent
@@ -987,14 +1195,71 @@ async fn handle_event(
                 } else {
                     ToolStatus::Failed
                 };
-                state.recent_tools.push(tool);
-                // Keep recent list bounded
-                if state.recent_tools.len() > 20 {
-                    state.recent_tools.remove(0);
+                if !success {
+                    if tool.result_preview.is_none() {
+                        tool.result_preview = Some(format_tool_error_preview(error.as_deref()));
+                    }
+                    tool.expanded = true;
                 }
+                state.recent_tools.push(tool);
+            } else if let Some(tool) = state
+                .recent_tools
+                .iter_mut()
+                .rev()
+                .find(|t| tool_activity_matches(t, &name, call_id.as_deref()))
+            {
+                tool.status = if success {
+                    ToolStatus::Success
+                } else {
+                    ToolStatus::Failed
+                };
+                if tool.duration_ms.is_none() {
+                    tool.duration_ms = Some(
+                        chrono::Utc::now()
+                            .signed_duration_since(tool.started_at)
+                            .num_milliseconds()
+                            .unsigned_abs(),
+                    );
+                }
+                if !success {
+                    if tool.result_preview.is_none() {
+                        tool.result_preview = Some(format_tool_error_preview(error.as_deref()));
+                    }
+                    tool.expanded = true;
+                }
+            } else {
+                // Resilience: ToolStarted was never received (broadcast lag or
+                // batched CodeAct execution). Create the tool directly in
+                // recent_tools so it still appears in the conversation.
+                let mut preview = state
+                    .orphaned_previews
+                    .remove(&(name.clone(), call_id.clone()));
+                if !success && preview.is_none() {
+                    preview = Some(format_tool_error_preview(error.as_deref()));
+                }
+                state.recent_tools.push(ToolActivity {
+                    call_id,
+                    name: name.clone(),
+                    started_at: chrono::Utc::now(),
+                    duration_ms: Some(0),
+                    status: if success {
+                        ToolStatus::Success
+                    } else {
+                        ToolStatus::Failed
+                    },
+                    detail: None,
+                    result_preview: preview,
+                    expanded: !success,
+                });
             }
+            // Keep recent list bounded
+            trim_recent_tools(state);
             if state.active_tools.is_empty() {
-                state.status_text.clear();
+                if success {
+                    state.status_text = DEFAULT_THINKING_STATUS.to_string();
+                } else {
+                    state.status_text.clear();
+                }
             }
         }
 
@@ -1016,6 +1281,11 @@ async fn handle_event(
                 .find(|t| tool_activity_matches(t, &name, call_id.as_deref()))
             {
                 tool.result_preview = Some(preview);
+            } else {
+                // Buffer the preview for a ToolCompleted that hasn't arrived
+                // yet (or whose ToolStarted was dropped). The ToolCompleted
+                // fallback path will pick this up.
+                state.orphaned_previews.insert((name, call_id), preview);
             }
         }
 
@@ -1041,17 +1311,35 @@ async fn handle_event(
                     cost_summary: None,
                 });
             }
-            state.scroll_offset = 0;
-            state.pinned_to_bottom = true;
+            // pinned_to_bottom is checked during render — no offset update needed
         }
 
         TuiEvent::Status(msg) => {
-            state.status_text = msg;
+            let trimmed = msg.trim();
+            let terminal_tool_status = if trimmed.eq_ignore_ascii_case("done") {
+                Some(ToolStatus::Success)
+            } else if trimmed.eq_ignore_ascii_case("interrupted")
+                || trimmed.eq_ignore_ascii_case("rejected")
+            {
+                Some(ToolStatus::Failed)
+            } else {
+                None
+            };
+            if let Some(tool_status) = terminal_tool_status {
+                finalize_active_tools(state, tool_status);
+                state.status_text.clear();
+                state.is_streaming = false;
+            } else {
+                state.status_text = msg;
+            }
         }
 
         TuiEvent::Response { content, thread_id } => {
             if let Some(thread_id) = thread_id {
                 state.current_thread_id = Some(thread_id);
+            }
+            if is_thread_switch_ack_for_current_thread(state, &content) {
+                return;
             }
             let was_streaming = state.is_streaming;
             state.is_streaming = false;
@@ -1083,9 +1371,8 @@ async fn handle_event(
                     cost_summary: None,
                 });
             }
-            state.scroll_offset = 0;
-            state.pinned_to_bottom = true;
-            state.active_tools.clear();
+            // pinned_to_bottom is checked during render — no offset update needed
+            finalize_active_tools(state, ToolStatus::Success);
 
             if let Some((active_model, models)) = parsed_model_response {
                 state.model = active_model;
@@ -1255,6 +1542,12 @@ async fn handle_event(
                     cost_usd,
                 });
             }
+            // Pre-compute sparkline so the dashboard renderer avoids
+            // iterating all messages every frame.
+            state
+                .dashboard
+                .token_sparkline
+                .push(input_tokens + output_tokens);
         }
 
         TuiEvent::Suggestions { suggestions } => {
@@ -1383,10 +1676,66 @@ async fn handle_event(
             messages,
             pending_approval,
         } => {
+            let pending_thread_history = if state
+                .pending_thread_history
+                .as_ref()
+                .is_some_and(|pending| pending.thread_id == thread_id)
+            {
+                state.pending_thread_history.take()
+            } else {
+                None
+            };
+            let preserve_inflight = pending_thread_history.as_ref().is_some_and(|pending| {
+                state
+                    .messages
+                    .iter()
+                    .any(|message| message.timestamp >= pending.requested_at)
+                    || !state.active_tools.is_empty()
+                    || state.is_streaming
+            });
+            let preserved_messages = if preserve_inflight {
+                pending_thread_history
+                    .as_ref()
+                    .map(|pending| {
+                        state
+                            .messages
+                            .iter()
+                            .filter(|message| message.timestamp >= pending.requested_at)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let preserved_active_tools = if preserve_inflight {
+                std::mem::take(&mut state.active_tools)
+            } else {
+                Vec::new()
+            };
+            let preserved_recent_tools = if preserve_inflight {
+                std::mem::take(&mut state.recent_tools)
+            } else {
+                Vec::new()
+            };
+            let preserved_orphaned_previews = if preserve_inflight {
+                std::mem::take(&mut state.orphaned_previews)
+            } else {
+                Default::default()
+            };
+            let preserved_status_text = preserve_inflight.then(|| state.status_text.clone());
+            let preserved_is_streaming = preserve_inflight.then_some(state.is_streaming);
+            let preserved_pending_approval = if preserve_inflight {
+                state.pending_approval.clone()
+            } else {
+                None
+            };
+
             state.current_thread_id = Some(thread_id.clone());
             state.messages.clear();
             state.active_tools.clear();
             state.recent_tools.clear();
+            state.orphaned_previews.clear();
             state.is_streaming = false;
             state.status_text.clear();
             state.pending_approval = pending_approval.map(|approval| ApprovalRequest {
@@ -1397,6 +1746,7 @@ async fn handle_event(
                 allow_always: approval.allow_always,
                 selected: 0,
             });
+            state.plan_state = None;
             state.suggestions.clear();
             for thread in &mut state.threads {
                 thread.is_foreground = thread.id == thread_id;
@@ -1421,13 +1771,156 @@ async fn handle_event(
                 });
             }
 
-            state.scroll_offset = 0;
+            if preserve_inflight {
+                state.messages.extend(preserved_messages);
+                state.active_tools = preserved_active_tools;
+                state.recent_tools = preserved_recent_tools;
+                state.orphaned_previews = preserved_orphaned_previews;
+                state.status_text = preserved_status_text.unwrap_or_default();
+                state.is_streaming = preserved_is_streaming.unwrap_or(false);
+                if preserved_pending_approval.is_some() {
+                    state.pending_approval = preserved_pending_approval;
+                }
+            }
+
             state.pinned_to_bottom = true;
             state.toasts.push(Toast {
                 message: format!("Resumed conversation ({} messages)", state.messages.len()),
                 kind: ToastKind::Info,
                 created_at: chrono::Utc::now(),
             });
+        }
+    }
+}
+
+async fn handle_settings_key(
+    key: event::KeyEvent,
+    state: &mut AppState,
+    msg_tx: &mpsc::Sender<TuiUserMessage>,
+) -> bool {
+    if state.active_tab != ActiveTab::Settings
+        || state.pending_approval.is_some()
+        || state.help_visible
+        || state.tool_detail_modal.is_some()
+        || state.expanded_dashboard_panel.is_some()
+        || state.identity_file_modal.is_some()
+        || state.command_palette.visible
+        || state.search.active
+    {
+        return false;
+    }
+
+    if state.settings.editing {
+        match (key.code, key.modifiers) {
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                let Some(entry) = state.settings.selected_entry().cloned() else {
+                    state.settings.cancel_editing();
+                    return true;
+                };
+                let value = state.settings.edit_value.clone();
+                let command = format!("/config set {} {}", entry.path, value);
+                let _ = msg_tx
+                    .send(
+                        TuiUserMessage::text_only(command)
+                            .with_thread_id(state.current_thread_id.clone()),
+                    )
+                    .await;
+                if let Some(entry) = state.settings.selected_entry_mut() {
+                    entry.value = if entry.sensitive && !value.is_empty() {
+                        "********".to_string()
+                    } else {
+                        value.clone()
+                    };
+                    entry.source = "configured".to_string();
+                }
+                state.settings.cancel_editing();
+                state.status_text = format!("Saving setting {}...", entry.path);
+                state.toasts.push(Toast {
+                    message: format!("Set {}", entry.path),
+                    kind: ToastKind::Info,
+                    created_at: chrono::Utc::now(),
+                });
+                true
+            }
+            (KeyCode::Esc, _) => {
+                state.settings.cancel_editing();
+                true
+            }
+            (KeyCode::Backspace, _) => {
+                state.settings.edit_value.pop();
+                true
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                state.settings.edit_value.clear();
+                true
+            }
+            (KeyCode::Char('c'), KeyModifiers::CONTROL)
+            | (KeyCode::Char('/'), KeyModifiers::CONTROL) => false,
+            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                state.settings.edit_value.push(c);
+                true
+            }
+            _ => true,
+        }
+    } else {
+        match (key.code, key.modifiers) {
+            (KeyCode::Up, KeyModifiers::NONE) => {
+                state.settings.move_selection(-1);
+                true
+            }
+            (KeyCode::Down, KeyModifiers::NONE) => {
+                state.settings.move_selection(1);
+                true
+            }
+            (KeyCode::PageUp, _) => {
+                state.settings.page(-1);
+                true
+            }
+            (KeyCode::PageDown, _) => {
+                state.settings.page(1);
+                true
+            }
+            (KeyCode::Home, _) => {
+                state.settings.selected = 0;
+                state.settings.ensure_selected_visible();
+                true
+            }
+            (KeyCode::End, _) => {
+                state.settings.selected = state.settings.entries.len().saturating_sub(1);
+                state.settings.ensure_selected_visible();
+                true
+            }
+            (KeyCode::Enter, KeyModifiers::NONE)
+            | (KeyCode::Char('e'), KeyModifiers::NONE)
+            | (KeyCode::Char('E'), KeyModifiers::SHIFT) => {
+                state.settings.start_editing();
+                true
+            }
+            (KeyCode::Char('r'), KeyModifiers::NONE)
+            | (KeyCode::Char('R'), KeyModifiers::SHIFT) => {
+                let Some(entry) = state.settings.selected_entry().cloned() else {
+                    return true;
+                };
+                let command = format!("/config reset {}", entry.path);
+                let _ = msg_tx
+                    .send(
+                        TuiUserMessage::text_only(command)
+                            .with_thread_id(state.current_thread_id.clone()),
+                    )
+                    .await;
+                if let Some(entry) = state.settings.selected_entry_mut() {
+                    entry.value = entry.default_value.clone();
+                    entry.source = "default".to_string();
+                }
+                state.status_text = format!("Resetting setting {}...", entry.path);
+                state.toasts.push(Toast {
+                    message: format!("Reset {}", entry.path),
+                    kind: ToastKind::Info,
+                    created_at: chrono::Utc::now(),
+                });
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -1441,6 +1934,8 @@ fn resolve_key_action(
     let palette_active = state.command_palette.visible || state.model_picker.visible;
     let search_active = state.search.active;
     let help_active = state.help_visible;
+    let identity_file_active = state.identity_file_modal.is_some();
+    let dashboard_panel_active = state.expanded_dashboard_panel.is_some();
     let tool_detail_active = state.tool_detail_modal.is_some();
     let logs_active = state.active_tab == ActiveTab::Logs;
     let thread_picker_active = state.pending_thread_picker.is_some();
@@ -1451,6 +1946,8 @@ fn resolve_key_action(
         palette_active,
         search_active,
         help_active,
+        identity_file_active,
+        dashboard_panel_active,
         tool_detail_active,
         logs_active,
         thread_picker_active,
@@ -1465,6 +1962,8 @@ fn resolve_key_action(
         || palette_active
         || search_active
         || help_active
+        || identity_file_active
+        || dashboard_panel_active
         || tool_detail_active
         || thread_picker_active
     {
@@ -1486,6 +1985,39 @@ fn tool_activity_matches(tool: &ToolActivity, name: &str, call_id: Option<&str>)
     match call_id {
         Some(call_id) => tool.call_id.as_deref() == Some(call_id),
         None => tool.name == name,
+    }
+}
+
+fn format_tool_error_preview(error: Option<&str>) -> String {
+    match error.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(error) => format!("Error:\n{error}"),
+        None => "Error:\nTool failed".to_string(),
+    }
+}
+
+fn finalize_active_tools(state: &mut AppState, status: ToolStatus) {
+    if state.active_tools.is_empty() {
+        return;
+    }
+
+    let now = chrono::Utc::now();
+    for mut tool in state.active_tools.drain(..) {
+        tool.duration_ms = Some(
+            now.signed_duration_since(tool.started_at)
+                .num_milliseconds()
+                .unsigned_abs(),
+        );
+        tool.status = status;
+        tool.expanded = status == ToolStatus::Failed;
+        state.recent_tools.push(tool);
+    }
+
+    trim_recent_tools(state);
+}
+
+fn trim_recent_tools(state: &mut AppState) {
+    while state.recent_tools.len() > 20 {
+        state.recent_tools.remove(0);
     }
 }
 
@@ -1680,6 +2212,7 @@ async fn handle_mouse_click(
     state: &mut AppState,
     msg_tx: &mpsc::Sender<TuiUserMessage>,
     layout: &TuiLayout,
+    conversation: &ConversationWidget,
 ) {
     let terminal = terminal_area();
 
@@ -1706,7 +2239,7 @@ async fn handle_mouse_click(
                             .with_thread_id(None),
                     )
                     .await;
-                state.current_thread_id = Some(thread.id.clone());
+                begin_thread_history_switch(state, thread.id.clone());
             }
             state.pending_thread_picker = None;
             state.text_selection = None;
@@ -1730,22 +2263,111 @@ async fn handle_mouse_click(
         return;
     }
 
+    // Click outside identity file modal closes it
+    if state.identity_file_modal.is_some() {
+        let modal_area = dashboard_panel_modal_area(terminal);
+        if !rect_contains(modal_area, column, row) {
+            state.identity_file_modal = None;
+            state.text_selection = None;
+            return;
+        }
+        state.text_selection = None;
+        return;
+    }
+
+    // Click inside or outside expanded dashboard panel
+    if let Some(ref modal) = state.expanded_dashboard_panel {
+        let modal_area = dashboard_panel_modal_area(terminal);
+        if !rect_contains(modal_area, column, row) {
+            state.expanded_dashboard_panel = None;
+            state.text_selection = None;
+            return;
+        }
+
+        // For Learnings panel: detect clicks on identity file lines
+        if modal.panel == DashboardPanel::Learnings {
+            let inner_y = modal_area.y + 1; // +1 for border
+            let clicked_line = (row.saturating_sub(inner_y) + modal.scroll) as usize;
+            // Identity files start at line 5 (after header, blank, gauge, blank, section header, blank)
+            // Each identity file is on its own line
+            let identity_files = if !state.dashboard.identity_files.is_empty() {
+                state.dashboard.identity_files.clone()
+            } else {
+                state.identity_files.clone()
+            };
+            if !identity_files.is_empty() {
+                // The identity section starts at line 6 (0-indexed): header at 5, files at 6+
+                let identity_start = 6;
+                let identity_end = identity_start + identity_files.len();
+                if clicked_line >= identity_start && clicked_line < identity_end {
+                    let file_index = clicked_line - identity_start;
+                    if let Some(file_name) = identity_files.get(file_index) {
+                        // Look up content from identity_file_contents
+                        if let Some((_, content)) = state
+                            .identity_file_contents
+                            .iter()
+                            .find(|(name, _)| name == file_name)
+                        {
+                            state.identity_file_modal = Some(IdentityFileModal {
+                                name: file_name.clone(),
+                                content: content.clone(),
+                                scroll: 0,
+                            });
+                            state.text_selection = None;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Allow text selection within the modal
+        if let Some(bounds) = selectable_area_at(terminal, layout, state, column, row) {
+            state.text_selection = Some(TextSelection {
+                anchor: SelectionPoint { column, row },
+                focus: SelectionPoint { column, row },
+                bounds,
+            });
+        }
+        return;
+    }
+
     if let Some(tab) = tab_at(terminal, layout, state, column, row) {
         state.active_tab = tab;
         state.text_selection = None;
         return;
     }
 
-    if state.tool_detail_modal.is_none()
-        && let Some(area) = thread_list_sidebar_area(terminal, layout, state)
-        && let Some(index) = engine_thread_index_at(area, state, column, row)
-        && let Some(thread) = state.engine_threads.get(index)
-    {
-        let _ = msg_tx
-            .send(TuiUserMessage::open_engine_thread_detail(thread.id.clone()))
-            .await;
-        state.text_selection = None;
-        return;
+    // Click on a dashboard panel opens the expanded modal
+    if state.active_tab == ActiveTab::Dashboard {
+        let main_area = frame_sections(terminal, layout, state)[2];
+        if let Some(panel) = dashboard_panel_at(&widgets_theme(layout), main_area, column, row) {
+            state.expanded_dashboard_panel = Some(DashboardPanelModal { panel, scroll: 0 });
+            state.text_selection = None;
+            return;
+        }
+    }
+
+    // Click on a tool block toggles inline expansion
+    if state.active_tab == ActiveTab::Conversation {
+        let (conversation_area, _) =
+            conversation_work_areas(frame_sections(terminal, layout, state)[2], state);
+        if rect_contains(conversation_area, column, row) {
+            if conversation.tool_summary_at_row(row) {
+                state.tool_summary_expanded = !state.tool_summary_expanded;
+                state.text_selection = None;
+                return;
+            }
+
+            if let Some(tool_idx) = conversation.tool_index_at_row(row)
+                && let Some(tool) = state.recent_tools.get_mut(tool_idx)
+                && tool.result_preview.is_some()
+            {
+                tool.expanded = !tool.expanded;
+                state.text_selection = None;
+                return;
+            }
+        }
     }
 
     if let Some(bounds) = selectable_area_at(terminal, layout, state, column, row) {
@@ -1847,11 +2469,18 @@ fn tab_at(
         return None;
     }
 
+    // Tab layout: " ◦ Chat  ■ Dashboard  ▸ Logs [badge]  ⚙ Settings"
+    //              0 1234567 89012345678901 234567890...
+    // Ranges are generous to cover icon + label + optional badge.
     let relative_x = column.saturating_sub(tab_bar_area.x);
-    if (2..6).contains(&relative_x) {
+    if relative_x < 8 {
         Some(ActiveTab::Conversation)
-    } else if (8..12).contains(&relative_x) {
+    } else if (8..22).contains(&relative_x) {
+        Some(ActiveTab::Dashboard)
+    } else if (22..34).contains(&relative_x) {
         Some(ActiveTab::Logs)
+    } else if relative_x >= 34 {
+        Some(ActiveTab::Settings)
     } else {
         None
     }
@@ -1864,6 +2493,22 @@ fn selectable_area_at(
     column: u16,
     row: u16,
 ) -> Option<Rect> {
+    if state.identity_file_modal.is_some() {
+        let inner = tool_detail_inner_area(dashboard_panel_modal_area(size));
+        if rect_contains(inner, column, row) {
+            return Some(inner);
+        }
+        return None;
+    }
+
+    if state.expanded_dashboard_panel.is_some() {
+        let inner = tool_detail_inner_area(dashboard_panel_modal_area(size));
+        if rect_contains(inner, column, row) {
+            return Some(inner);
+        }
+        return None;
+    }
+
     if state.tool_detail_modal.is_some() {
         let inner = tool_detail_inner_area(tool_detail_modal_area(size));
         if rect_contains(inner, column, row) {
@@ -1873,58 +2518,7 @@ fn selectable_area_at(
     }
 
     let main_area = frame_sections(size, layout, state)[2];
-    let selectable = match state.active_tab {
-        ActiveTab::Logs => main_area,
-        ActiveTab::Conversation => {
-            if state.sidebar_visible && main_area.width > 40 {
-                let sidebar_width =
-                    (main_area.width as u32 * layout.sidebar.effective_width() as u32 / 100) as u16;
-                let conversation_width = main_area.width.saturating_sub(sidebar_width + 1);
-
-                Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([
-                        Constraint::Length(conversation_width),
-                        Constraint::Length(1),
-                        Constraint::Length(sidebar_width),
-                    ])
-                    .split(main_area)[0]
-            } else {
-                main_area
-            }
-        }
-    };
-
-    rect_contains(selectable, column, row).then_some(selectable)
-}
-
-fn thread_list_sidebar_area(size: Rect, layout: &TuiLayout, state: &AppState) -> Option<Rect> {
-    if state.active_tab != ActiveTab::Conversation || !state.sidebar_visible {
-        return None;
-    }
-
-    let main_area = frame_sections(size, layout, state)[2];
-    if main_area.width <= 40 {
-        return None;
-    }
-
-    let sidebar_width =
-        (main_area.width as u32 * layout.sidebar.effective_width() as u32 / 100) as u16;
-    let conversation_width = main_area.width.saturating_sub(sidebar_width + 1);
-    let horizontal = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(conversation_width),
-            Constraint::Length(1),
-            Constraint::Length(sidebar_width),
-        ])
-        .split(main_area);
-    let sidebar_area = horizontal[2];
-    let sidebar_split = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(sidebar_area);
-    Some(sidebar_split[1])
+    rect_contains(main_area, column, row).then_some(main_area)
 }
 
 fn approval_action_at(
@@ -1983,6 +2577,37 @@ fn thread_picker_index_at(
     Some(thread_index)
 }
 
+fn dashboard_panel_modal_area(size: Rect) -> Rect {
+    let width = (size.width * 3 / 4)
+        .max(40)
+        .min(size.width.saturating_sub(4));
+    let height = (size.height * 3 / 4)
+        .max(10)
+        .min(size.height.saturating_sub(4));
+    let x = (size.width.saturating_sub(width)) / 2;
+    let y = (size.height.saturating_sub(height)) / 2;
+    Rect::new(x, y, width, height)
+}
+
+fn dashboard_panel_at(
+    theme: &crate::theme::Theme,
+    main_area: Rect,
+    column: u16,
+    row: u16,
+) -> Option<crate::widgets::DashboardPanel> {
+    let widget = crate::widgets::dashboard::DashboardWidget::new(theme.clone());
+    for (panel, area) in widget.panel_areas(main_area) {
+        if rect_contains(area, column, row) {
+            return Some(panel);
+        }
+    }
+    None
+}
+
+fn widgets_theme(layout: &TuiLayout) -> crate::theme::Theme {
+    layout.resolve_theme()
+}
+
 fn tool_detail_modal_area(size: Rect) -> Rect {
     let width = (size.width * 3 / 4)
         .max(40)
@@ -2006,6 +2631,26 @@ fn tool_detail_inner_area(size: Rect) -> Rect {
 
 fn rect_contains(rect: Rect, column: u16, row: u16) -> bool {
     column >= rect.x && column < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+}
+
+fn conversation_work_areas(main_area: Rect, state: &AppState) -> (Rect, Option<Rect>) {
+    if !state.work_sidebar_visible || main_area.width < 96 {
+        return (main_area, None);
+    }
+
+    let sidebar_width = if main_area.width >= 140 {
+        42
+    } else if main_area.width >= 115 {
+        36
+    } else {
+        32
+    };
+    let areas = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(40), Constraint::Length(sidebar_width)])
+        .split(main_area);
+
+    (areas[0], Some(areas[1]))
 }
 
 fn clamp_point_to_rect(point: SelectionPoint, bounds: Rect) -> SelectionPoint {
@@ -2092,58 +2737,41 @@ fn render_frame(
         .tab_bar
         .render(tab_bar_area, frame.buffer_mut(), state);
 
-    // Track conversation area height for page-scroll calculations
-    state.conversation_height = main_area.height;
-
     // Main area: conversation/logs | sidebar
     match state.active_tab {
         ActiveTab::Logs => {
+            state.conversation_height = main_area.height;
             // Logs tab takes the full main area (no sidebar)
             widgets.logs.render(main_area, frame.buffer_mut(), state);
         }
+        ActiveTab::Dashboard => {
+            state.conversation_height = main_area.height;
+            widgets
+                .dashboard
+                .render(main_area, frame.buffer_mut(), state);
+        }
+        ActiveTab::Settings => {
+            state.conversation_height = main_area.height;
+            state.settings.visible_rows =
+                crate::widgets::settings::SettingsWidget::visible_rows(main_area);
+            state.settings.ensure_selected_visible();
+            widgets
+                .settings
+                .render(main_area, frame.buffer_mut(), state);
+        }
         ActiveTab::Conversation => {
-            if state.sidebar_visible && main_area.width > 40 {
-                let sidebar_width =
-                    (main_area.width as u32 * layout.sidebar.effective_width() as u32 / 100) as u16;
-                let conversation_width = main_area.width.saturating_sub(sidebar_width + 1);
-
-                let horizontal = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([
-                        Constraint::Length(conversation_width),
-                        Constraint::Length(1), // border
-                        Constraint::Length(sidebar_width),
-                    ])
-                    .split(main_area);
-
-                let conv_area = horizontal[0];
-                let border_area = horizontal[1];
-                let sidebar_area = horizontal[2];
-
+            let (conversation_area, sidebar_area) = conversation_work_areas(main_area, state);
+            state.conversation_height = conversation_area.height;
+            widgets
+                .conversation
+                .render(conversation_area, frame.buffer_mut(), state);
+            if let Some(sidebar_area) = sidebar_area {
                 widgets
-                    .conversation
-                    .render(conv_area, frame.buffer_mut(), state);
-
-                // Vertical border
-                render_vertical_border(frame, border_area, layout);
-
-                // Split sidebar into tool panel and thread list
-                let sidebar_split = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                    .split(sidebar_area);
-
-                widgets
-                    .tool_panel
-                    .render(sidebar_split[0], frame.buffer_mut(), state);
-                widgets
-                    .thread_list
-                    .render(sidebar_split[1], frame.buffer_mut(), state);
-            } else {
-                widgets
-                    .conversation
-                    .render(main_area, frame.buffer_mut(), state);
+                    .work_sidebar
+                    .render(sidebar_area, frame.buffer_mut(), state);
             }
+            // Sync max_scroll_offset from the last render for scroll clamping
+            state.max_scroll_offset = widgets.conversation.last_max_offset();
         }
     }
 
@@ -2209,12 +2837,26 @@ fn render_frame(
             .render_picker(modal_area, frame.buffer_mut(), state);
     }
 
+    // Expanded dashboard panel modal (click on panel)
+    if state.expanded_dashboard_panel.is_some() {
+        let theme = layout.resolve_theme();
+        let widget = crate::widgets::dashboard::DashboardWidget::new(theme);
+        widget.render_expanded_panel(size, frame.buffer_mut(), state);
+    }
+
+    // Identity file viewer modal
+    if state.identity_file_modal.is_some() {
+        let theme = layout.resolve_theme();
+        let widget = crate::widgets::dashboard::DashboardWidget::new(theme);
+        widget.render_identity_file_modal(size, frame.buffer_mut(), state);
+    }
+
     // Tool detail modal (Ctrl+E)
     if state.tool_detail_modal.is_some() {
         render_tool_detail_modal(frame, size, state, layout);
     }
 
-    // Help overlay (F1)
+    // Help overlay
     if state.help_visible {
         let help_area = HelpOverlayWidget::modal_area(size);
         widgets.help.render(help_area, frame.buffer_mut(), state);
@@ -2254,19 +2896,6 @@ fn update_input_overlays_from_input(
         state.command_palette.open(filter);
     } else {
         state.command_palette.close();
-    }
-}
-
-/// Render a vertical border line.
-fn render_vertical_border(frame: &mut ratatui::Frame<'_>, area: Rect, layout: &TuiLayout) {
-    let theme = layout.resolve_theme();
-    let border_style = theme.border_style();
-
-    for y in area.y..area.y + area.height {
-        if let Some(cell) = frame.buffer_mut().cell_mut((area.x, y)) {
-            cell.set_symbol("\u{2502}");
-            cell.set_style(border_style);
-        }
     }
 }
 
@@ -2324,9 +2953,25 @@ fn render_tool_detail_modal(
     block.render(area, frame.buffer_mut());
 
     let lines = crate::render::render_markdown(&modal.content, inner.width as usize, &theme);
+    let total_lines = lines.len();
+    let visible = inner.height as usize;
 
     let paragraph = Paragraph::new(lines).scroll((modal.scroll, 0));
     paragraph.render(inner, frame.buffer_mut());
+
+    // Render scrollbar when content exceeds viewport
+    if total_lines > visible {
+        use rat_scrolled::{Scroll, ScrollState};
+        use ratatui::widgets::StatefulWidget;
+        let mut ss = ScrollState::default();
+        ss.set_offset(modal.scroll as usize);
+        ss.set_page_len(visible);
+        ss.set_max_offset(total_lines.saturating_sub(visible));
+        Scroll::vertical()
+            .begin_symbol(None)
+            .end_symbol(None)
+            .render(inner, frame.buffer_mut(), &mut ss);
+    }
 }
 
 /// Render notification toasts in the bottom-right corner.
@@ -2498,7 +3143,7 @@ mod tests {
     use crate::widgets::approval::ApprovalWidget;
     use crate::widgets::registry::create_default_widgets;
     use crate::widgets::thread_picker::ThreadPickerWidget;
-    use crate::widgets::{ActiveTab, ApprovalRequest, MessageRole, ThreadStatus};
+    use crate::widgets::{ActiveTab, ApprovalRequest, MessageRole, SettingEntry, ThreadStatus};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::layout::Rect;
 
@@ -2608,6 +3253,49 @@ mod tests {
         .await;
 
         assert_eq!(state.current_thread_id.as_deref(), Some("thread-42"));
+    }
+
+    #[tokio::test]
+    async fn settings_tab_edits_selected_setting_via_config_command() {
+        let mut state = AppState {
+            active_tab: ActiveTab::Settings,
+            ..AppState::default()
+        };
+        state
+            .settings
+            .set_entries(vec![SettingEntry::new("agent.max_tool_iterations", "50")]);
+
+        apply_event(
+            &mut state,
+            TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        )
+        .await;
+        assert!(state.settings.editing);
+
+        state.settings.edit_value.clear();
+        for ch in "80".chars() {
+            apply_event(
+                &mut state,
+                TuiEvent::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+            )
+            .await;
+        }
+
+        let messages = apply_event_and_take_messages(
+            &mut state,
+            TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        )
+        .await;
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "/config set agent.max_tool_iterations 80");
+        assert_eq!(
+            state
+                .settings
+                .selected_entry()
+                .map(|entry| entry.value.as_str()),
+            Some("80")
+        );
     }
 
     #[tokio::test]
@@ -2788,61 +3476,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mouse_click_switches_active_tab() {
-        let mut state = AppState::default();
-
-        apply_event(&mut state, TuiEvent::MouseClick { column: 9, row: 0 }).await;
-
-        assert_eq!(state.active_tab, ActiveTab::Logs);
-    }
-
-    #[tokio::test]
-    async fn mouse_click_engine_thread_row_requests_detail_modal_data() {
-        let now = chrono::Utc::now();
+    async fn thread_picker_select_sets_loading_feedback() {
         let mut state = AppState {
-            engine_threads: vec![EngineThreadInfo {
-                id: "eng-1".to_string(),
-                goal: "Check Hacker News hourly".to_string(),
-                thread_type: "Mission".to_string(),
-                status: ThreadStatus::Active,
-                step_count: 5,
-                total_tokens: 4_096,
-                started_at: Some(now - chrono::Duration::minutes(9)),
-                updated_at: Some(now),
-            }],
+            pending_thread_picker: Some(crate::widgets::ThreadPickerState {
+                threads: vec![ThreadEntry {
+                    id: "thread-1".to_string(),
+                    title: Some("Bug bash".to_string()),
+                    message_count: 3,
+                    last_activity: "2026-04-03 12:00".to_string(),
+                    channel: "repl".to_string(),
+                }],
+                selected: 0,
+            }),
             ..Default::default()
         };
 
-        let layout = TuiLayout::default();
-        let area = thread_list_sidebar_area(Rect::new(0, 0, 80, 24), &layout, &state)
-            .expect("thread list area should exist");
-        let click = (area.y..area.y + area.height)
-            .find_map(|row| {
-                (area.x..area.x + area.width).find_map(|column| {
-                    (engine_thread_index_at(area, &state, column, row) == Some(0))
-                        .then_some((column, row))
-                })
-            })
-            .expect("expected a clickable engine thread row");
-
         let messages = apply_event_and_take_messages(
             &mut state,
-            TuiEvent::MouseClick {
-                column: click.0,
-                row: click.1,
-            },
+            TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         )
         .await;
 
+        assert!(state.pending_thread_picker.is_none());
         assert_eq!(messages.len(), 1);
-        assert!(messages[0].text.is_empty());
+        assert_eq!(messages[0].text, "/thread thread-1");
         assert!(messages[0].thread_id.is_none());
-        match &messages[0].ui_action {
-            Some(crate::event::TuiUiAction::OpenEngineThreadDetail { thread_id }) => {
-                assert_eq!(thread_id, "eng-1");
-            }
-            other => panic!("expected engine thread detail action, got {other:?}"),
-        }
+        assert_eq!(state.current_thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(state.status_text, THREAD_HISTORY_STATUS);
+        assert_eq!(
+            state
+                .pending_thread_history
+                .as_ref()
+                .map(|pending| pending.thread_id.as_str()),
+            Some("thread-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn mouse_click_switches_active_tab() {
+        let mut state = AppState::default();
+
+        // Column 12 hits "Dashboard" in: " ◦ Chat  ■ Dashboard  ▸ Logs"
+        apply_event(&mut state, TuiEvent::MouseClick { column: 12, row: 0 }).await;
+        assert_eq!(state.active_tab, ActiveTab::Dashboard);
+
+        // Column 25 hits "Logs"
+        apply_event(&mut state, TuiEvent::MouseClick { column: 25, row: 0 }).await;
+        assert_eq!(state.active_tab, ActiveTab::Logs);
     }
 
     #[tokio::test]
@@ -2924,6 +3604,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conversation_history_clears_stale_plan_state() {
+        let mut state = AppState {
+            plan_state: Some(PlanState {
+                plan_id: "old-plan".to_string(),
+                title: "Old plan".to_string(),
+                status: PlanStatus::Executing,
+                steps: vec![PlanStep {
+                    index: 0,
+                    title: "Old step".to_string(),
+                    status: PlanStepStatus::InProgress,
+                    result: None,
+                }],
+                mission_id: None,
+                updated_at: chrono::Utc::now(),
+            }),
+            ..Default::default()
+        };
+
+        apply_event(
+            &mut state,
+            TuiEvent::ConversationHistory {
+                thread_id: "thread-1".to_string(),
+                messages: vec![HistoryMessage {
+                    role: "assistant".to_string(),
+                    content: "No plan here".to_string(),
+                    timestamp: chrono::Utc::now(),
+                }],
+                pending_approval: None,
+            },
+        )
+        .await;
+
+        assert!(state.plan_state.is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_plan_update_clears_stale_plan_state() {
+        let mut state = AppState {
+            plan_state: Some(PlanState {
+                plan_id: "old-plan".to_string(),
+                title: "Old plan".to_string(),
+                status: PlanStatus::Executing,
+                steps: vec![PlanStep {
+                    index: 0,
+                    title: "Old step".to_string(),
+                    status: PlanStepStatus::InProgress,
+                    result: None,
+                }],
+                mission_id: None,
+                updated_at: chrono::Utc::now(),
+            }),
+            ..Default::default()
+        };
+
+        apply_event(
+            &mut state,
+            TuiEvent::PlanUpdate {
+                plan_id: "empty".to_string(),
+                title: "".to_string(),
+                status: "draft".to_string(),
+                steps: Vec::new(),
+                mission_id: None,
+                thread_id: None,
+            },
+        )
+        .await;
+
+        assert!(state.plan_state.is_none());
+    }
+
+    #[tokio::test]
+    async fn conversation_history_preserves_prompt_submitted_after_resume_selection() {
+        let requested_at = chrono::Utc::now();
+        let active_tool_started_at = requested_at + chrono::Duration::milliseconds(2);
+        let mut state = AppState {
+            pending_thread_history: Some(PendingThreadHistory {
+                thread_id: "thread-1".to_string(),
+                requested_at,
+            }),
+            messages: vec![
+                ChatMessage {
+                    role: MessageRole::User,
+                    content: "old thread prompt".to_string(),
+                    timestamp: requested_at - chrono::Duration::seconds(5),
+                    cost_summary: None,
+                },
+                ChatMessage {
+                    role: MessageRole::User,
+                    content: "new prompt".to_string(),
+                    timestamp: requested_at + chrono::Duration::milliseconds(1),
+                    cost_summary: None,
+                },
+            ],
+            active_tools: vec![ToolActivity {
+                call_id: Some("call-1".to_string()),
+                name: "fetch".to_string(),
+                started_at: active_tool_started_at,
+                duration_ms: None,
+                status: ToolStatus::Running,
+                detail: Some("https://example.test".to_string()),
+                result_preview: None,
+                expanded: false,
+            }],
+            status_text: "Running fetch...".to_string(),
+            ..Default::default()
+        };
+
+        apply_event(
+            &mut state,
+            TuiEvent::ConversationHistory {
+                thread_id: "thread-1".to_string(),
+                messages: vec![HistoryMessage {
+                    role: "assistant".to_string(),
+                    content: "resumed history".to_string(),
+                    timestamp: requested_at - chrono::Duration::seconds(10),
+                }],
+                pending_approval: None,
+            },
+        )
+        .await;
+
+        assert!(state.pending_thread_history.is_none());
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].content, "resumed history");
+        assert_eq!(state.messages[1].content, "new prompt");
+        assert_eq!(state.active_tools.len(), 1);
+        assert_eq!(state.active_tools[0].call_id.as_deref(), Some("call-1"));
+        assert_eq!(state.status_text, "Running fetch...");
+    }
+
+    #[tokio::test]
+    async fn thread_switch_ack_does_not_clear_inflight_resume_prompt() {
+        let requested_at = chrono::Utc::now();
+        let mut state = AppState {
+            current_thread_id: Some("thread-1".to_string()),
+            pending_thread_history: Some(PendingThreadHistory {
+                thread_id: "thread-1".to_string(),
+                requested_at,
+            }),
+            messages: vec![ChatMessage {
+                role: MessageRole::User,
+                content: "new prompt".to_string(),
+                timestamp: requested_at + chrono::Duration::milliseconds(1),
+                cost_summary: None,
+            }],
+            active_tools: vec![ToolActivity {
+                call_id: Some("call-1".to_string()),
+                name: "fetch".to_string(),
+                started_at: requested_at + chrono::Duration::milliseconds(2),
+                duration_ms: None,
+                status: ToolStatus::Running,
+                detail: Some("https://example.test".to_string()),
+                result_preview: None,
+                expanded: false,
+            }],
+            status_text: "Running fetch...".to_string(),
+            ..Default::default()
+        };
+
+        apply_event(
+            &mut state,
+            TuiEvent::Response {
+                content: "Switched to thread thread-1".to_string(),
+                thread_id: None,
+            },
+        )
+        .await;
+
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].content, "new prompt");
+        assert_eq!(state.active_tools.len(), 1);
+        assert_eq!(state.active_tools[0].call_id.as_deref(), Some("call-1"));
+        assert_eq!(state.status_text, "Running fetch...");
+    }
+
+    #[tokio::test]
     async fn mouse_click_thread_picker_row_resumes_thread() {
         let mut state = AppState {
             pending_thread_picker: Some(crate::widgets::ThreadPickerState {
@@ -2963,6 +3819,14 @@ mod tests {
         assert_eq!(messages[0].text, "/thread thread-2");
         assert!(messages[0].thread_id.is_none());
         assert_eq!(state.current_thread_id.as_deref(), Some("thread-2"));
+        assert_eq!(state.status_text, THREAD_HISTORY_STATUS);
+        assert_eq!(
+            state
+                .pending_thread_history
+                .as_ref()
+                .map(|pending| pending.thread_id.as_str()),
+            Some("thread-2")
+        );
     }
 
     #[tokio::test]
@@ -3180,6 +4044,7 @@ mod tests {
     async fn submit_uses_current_thread_scope() {
         let mut state = AppState {
             current_thread_id: Some("thread-123".to_string()),
+            is_streaming: true,
             ..Default::default()
         };
         let layout = TuiLayout::default();
@@ -3200,6 +4065,11 @@ mod tests {
         let message = msg_rx.try_recv().expect("message sent");
         assert_eq!(message.text, "run it");
         assert_eq!(message.thread_id.as_deref(), Some("thread-123"));
+        assert_eq!(state.status_text, DEFAULT_THINKING_STATUS);
+        assert!(
+            !state.is_streaming,
+            "submitting a new prompt should make the thinking status visible"
+        );
     }
 
     #[tokio::test]
@@ -3349,5 +4219,226 @@ mod tests {
             state.recent_tools[0].result_preview.as_deref(),
             Some("preview-2")
         );
+    }
+
+    #[tokio::test]
+    async fn failed_tool_completion_preserves_error_preview() {
+        let mut state = AppState::default();
+
+        apply_event(
+            &mut state,
+            TuiEvent::ToolStarted {
+                name: "grep".to_string(),
+                detail: Some("missing query".to_string()),
+                call_id: Some("call-1".to_string()),
+            },
+        )
+        .await;
+        apply_event(
+            &mut state,
+            TuiEvent::ToolCompleted {
+                name: "grep".to_string(),
+                success: false,
+                error: Some("no lease for action 'grep'".to_string()),
+                call_id: Some("call-1".to_string()),
+            },
+        )
+        .await;
+
+        assert!(state.active_tools.is_empty());
+        assert_eq!(state.recent_tools.len(), 1);
+        assert_eq!(state.recent_tools[0].status, ToolStatus::Failed);
+        assert!(state.recent_tools[0].expanded);
+        assert_eq!(
+            state.recent_tools[0].result_preview.as_deref(),
+            Some("Error:\nno lease for action 'grep'")
+        );
+        assert!(state.status_text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn successful_tool_completion_restores_thinking_status() {
+        let mut state = AppState::default();
+
+        apply_event(
+            &mut state,
+            TuiEvent::ToolStarted {
+                name: "grep".to_string(),
+                detail: Some("query".to_string()),
+                call_id: Some("call-1".to_string()),
+            },
+        )
+        .await;
+        apply_event(
+            &mut state,
+            TuiEvent::ToolCompleted {
+                name: "grep".to_string(),
+                success: true,
+                error: None,
+                call_id: Some("call-1".to_string()),
+            },
+        )
+        .await;
+
+        assert!(state.active_tools.is_empty());
+        assert_eq!(state.status_text, DEFAULT_THINKING_STATUS);
+    }
+
+    #[tokio::test]
+    async fn done_status_finalizes_active_tools_without_completion_event() {
+        let mut state = AppState::default();
+
+        apply_event(
+            &mut state,
+            TuiEvent::ToolStarted {
+                name: "fetch".to_string(),
+                detail: Some("https://example.test".to_string()),
+                call_id: Some("call-1".to_string()),
+            },
+        )
+        .await;
+        apply_event(
+            &mut state,
+            TuiEvent::ToolResult {
+                name: "fetch".to_string(),
+                preview: "body".to_string(),
+                call_id: Some("call-1".to_string()),
+            },
+        )
+        .await;
+        apply_event(&mut state, TuiEvent::Status("Done".into())).await;
+
+        assert!(state.active_tools.is_empty());
+        assert_eq!(state.recent_tools.len(), 1);
+        assert_eq!(state.recent_tools[0].status, ToolStatus::Success);
+        assert_eq!(
+            state.recent_tools[0].result_preview.as_deref(),
+            Some("body")
+        );
+    }
+
+    #[tokio::test]
+    async fn response_finalizes_active_tools_without_completion_event() {
+        let mut state = AppState::default();
+
+        apply_event(
+            &mut state,
+            TuiEvent::ToolStarted {
+                name: "fetch".to_string(),
+                detail: Some("https://example.test".to_string()),
+                call_id: Some("call-1".to_string()),
+            },
+        )
+        .await;
+        apply_event(
+            &mut state,
+            TuiEvent::Response {
+                content: "done".to_string(),
+                thread_id: None,
+            },
+        )
+        .await;
+
+        assert!(state.active_tools.is_empty());
+        assert_eq!(state.recent_tools.len(), 1);
+        assert_eq!(state.recent_tools[0].status, ToolStatus::Success);
+    }
+
+    #[tokio::test]
+    async fn late_tool_completion_updates_finalized_tool_without_duplicate() {
+        let mut state = AppState::default();
+
+        apply_event(
+            &mut state,
+            TuiEvent::ToolStarted {
+                name: "fetch".to_string(),
+                detail: Some("https://example.test".to_string()),
+                call_id: Some("call-1".to_string()),
+            },
+        )
+        .await;
+        apply_event(&mut state, TuiEvent::Status("Done".into())).await;
+        apply_event(
+            &mut state,
+            TuiEvent::ToolCompleted {
+                name: "fetch".to_string(),
+                success: true,
+                error: None,
+                call_id: Some("call-1".to_string()),
+            },
+        )
+        .await;
+
+        assert!(state.active_tools.is_empty());
+        assert_eq!(state.recent_tools.len(), 1);
+        assert_eq!(state.recent_tools[0].status, ToolStatus::Success);
+    }
+
+    #[tokio::test]
+    async fn done_status_clears_spinner() {
+        let mut state = AppState {
+            status_text: "Thinking...".to_string(),
+            is_streaming: true,
+            ..AppState::default()
+        };
+
+        apply_event(&mut state, TuiEvent::Status("Done".into())).await;
+
+        assert!(
+            state.status_text.is_empty(),
+            "status_text should be cleared on Done"
+        );
+        assert!(!state.is_streaming, "is_streaming should be false on Done");
+    }
+
+    #[tokio::test]
+    async fn interrupted_status_clears_spinner() {
+        let mut state = AppState {
+            status_text: "Running shell...".to_string(),
+            ..AppState::default()
+        };
+
+        apply_event(&mut state, TuiEvent::Status("Interrupted".into())).await;
+
+        assert!(state.status_text.is_empty());
+        assert!(!state.is_streaming);
+    }
+
+    #[tokio::test]
+    async fn non_terminal_status_sets_status_text() {
+        let mut state = AppState::default();
+
+        apply_event(&mut state, TuiEvent::Status("Compacting context...".into())).await;
+
+        assert_eq!(state.status_text, "Compacting context...");
+    }
+
+    #[tokio::test]
+    async fn skill_activated_event_tracks_unique_skills() {
+        let mut state = AppState::default();
+
+        apply_event(
+            &mut state,
+            TuiEvent::SkillActivated {
+                skill_names: vec!["apple".to_string(), "creative".to_string()],
+            },
+        )
+        .await;
+
+        assert_eq!(state.activated_skills.len(), 2);
+        assert!(state.activated_skills.contains(&"apple".to_string()));
+        assert!(state.activated_skills.contains(&"creative".to_string()));
+
+        // Send overlapping names — should dedup
+        apply_event(
+            &mut state,
+            TuiEvent::SkillActivated {
+                skill_names: vec!["creative".to_string(), "research".to_string()],
+            },
+        )
+        .await;
+
+        assert_eq!(state.activated_skills.len(), 3);
+        assert!(state.activated_skills.contains(&"research".to_string()));
     }
 }

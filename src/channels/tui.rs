@@ -77,7 +77,7 @@ pub fn group_skills_by_tag(
 
 /// Resolve the effective TUI layout from the workspace file plus env-backed
 /// channel config. File-based widget settings are loaded first, then the
-/// explicit config overrides theme and sidebar visibility.
+/// explicit config overrides theme.
 pub fn resolve_tui_layout(
     config: &crate::config::TuiChannelConfig,
     workspace_root: &Path,
@@ -85,7 +85,6 @@ pub fn resolve_tui_layout(
     let layout_path = workspace_root.join("tui").join("layout.json");
     let mut layout = TuiLayout::load_from_file(&layout_path);
     layout.theme = config.theme.clone();
-    layout.sidebar.visible = config.sidebar_visible;
     layout
 }
 
@@ -193,6 +192,68 @@ fn build_engine_thread_detail_event(detail: crate::bridge::EngineThreadDetail) -
     }
 }
 
+/// Extract human-readable preview from tool output.
+///
+/// Tool outputs are typically JSON wrappers around the real content.
+/// This unwraps common shapes so the TUI shows meaningful text:
+///   - `{"content": "..."}` → file content, grep content mode
+///   - `{"output": "..."}`  → shell/bash output
+///   - `{"files": [...]}`   → glob / grep files_with_matches
+///   - `{"counts": [...]}`  → grep count mode
+fn extract_tool_preview(_tool_name: &str, raw: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+
+    // File Read, Grep content mode: {"content": "..."}
+    if let Some(content) = val.get("content").and_then(|c| c.as_str()) {
+        return content.to_string();
+    }
+
+    // Shell / Bash: {"output": "...", "exit_code": N}
+    if let Some(output) = val.get("output").and_then(|o| o.as_str()) {
+        return output.to_string();
+    }
+
+    // Glob, Grep files_with_matches: {"files": ["a.rs", "b.rs"], "count": N}
+    if let Some(files) = val.get("files").and_then(|f| f.as_array()) {
+        let names: Vec<&str> = files.iter().filter_map(|f| f.as_str()).collect();
+        let count = val
+            .get("count")
+            .and_then(|c| c.as_u64())
+            .unwrap_or(names.len() as u64);
+        if names.is_empty() {
+            return format!("{count} results (none matched)");
+        }
+        return names.join("\n");
+    }
+
+    // Grep count mode: {"counts": [{"file": "a.rs", "count": 3}], "total": N}
+    if let Some(counts) = val.get("counts").and_then(|c| c.as_array()) {
+        let lines: Vec<String> = counts
+            .iter()
+            .filter_map(|entry| {
+                let file = entry.get("file")?.as_str()?;
+                let n = entry.get("count")?.as_u64()?;
+                Some(format!("{file}: {n}"))
+            })
+            .collect();
+        let total = val.get("total").and_then(|t| t.as_u64()).unwrap_or(0);
+        if lines.is_empty() {
+            return format!("{total} total matches");
+        }
+        return format!("{}\n({total} total)", lines.join("\n"));
+    }
+
+    // Glob directory listing: {"entries": [...], "count": N}
+    if let Some(entries) = val.get("entries").and_then(|e| e.as_array()) {
+        let names: Vec<&str> = entries.iter().filter_map(|e| e.as_str()).collect();
+        return names.join("\n");
+    }
+
+    raw.to_string()
+}
+
 /// TUI channel backed by `ironclaw_tui`.
 pub struct TuiChannel {
     user_id: String,
@@ -208,7 +269,10 @@ pub struct TuiChannel {
     workspace_path: String,
     memory_count: usize,
     identity_files: Vec<String>,
+    identity_file_contents: Vec<(String, String)>,
+    memory_entries: Vec<ironclaw_tui::MemoryEntry>,
     available_models: Vec<String>,
+    settings: Vec<ironclaw_tui::SettingEntry>,
 }
 
 impl TuiChannel {
@@ -233,7 +297,10 @@ impl TuiChannel {
             workspace_path: String::new(),
             memory_count: 0,
             identity_files: Vec::new(),
+            identity_file_contents: Vec::new(),
+            memory_entries: Vec::new(),
             available_models: Vec::new(),
+            settings: Vec::new(),
         }
     }
 
@@ -285,9 +352,27 @@ impl TuiChannel {
         self
     }
 
+    /// Set the identity file contents for the file viewer.
+    pub fn with_identity_file_contents(mut self, contents: Vec<(String, String)>) -> Self {
+        self.identity_file_contents = contents;
+        self
+    }
+
+    /// Set the memory entries for the Learnings panel.
+    pub fn with_memory_entries(mut self, entries: Vec<ironclaw_tui::MemoryEntry>) -> Self {
+        self.memory_entries = entries;
+        self
+    }
+
     /// Set the available models for the `/model` picker.
     pub fn with_available_models(mut self, models: Vec<String>) -> Self {
         self.available_models = models;
+        self
+    }
+
+    /// Set initial settings for the Settings tab.
+    pub fn with_settings(mut self, settings: Vec<ironclaw_tui::SettingEntry>) -> Self {
+        self.settings = settings;
         self
     }
 }
@@ -316,7 +401,10 @@ impl Channel for TuiChannel {
             workspace_path: self.workspace_path.clone(),
             memory_count: self.memory_count,
             identity_files: self.identity_files.clone(),
+            identity_file_contents: self.identity_file_contents.clone(),
+            memory_entries: self.memory_entries.clone(),
             available_models: self.available_models.clone(),
+            settings: self.settings.clone(),
         };
 
         let ironclaw_tui::TuiAppHandle {
@@ -466,8 +554,8 @@ impl Channel for TuiChannel {
                 preview,
                 call_id,
             } => TuiEvent::ToolResult {
+                preview: extract_tool_preview(&name, &preview),
                 name,
-                preview,
                 call_id,
             },
             StatusUpdate::StreamChunk(chunk) => TuiEvent::StreamChunk(chunk),
@@ -625,9 +713,34 @@ impl Channel for TuiChannel {
                     }
                 }),
             },
-            StatusUpdate::SkillActivated { .. } | StatusUpdate::ImageGenerated { .. } => {
+            StatusUpdate::SkillActivated { skill_names } => {
+                TuiEvent::SkillActivated { skill_names }
+            }
+            StatusUpdate::ImageGenerated { .. } => {
                 return Ok(());
             }
+            StatusUpdate::PlanUpdate {
+                plan_id,
+                title,
+                status,
+                steps,
+                mission_id,
+            } => TuiEvent::PlanUpdate {
+                plan_id,
+                title,
+                status,
+                steps: steps
+                    .into_iter()
+                    .map(|s| ironclaw_tui::TuiPlanStepDto {
+                        index: s.index,
+                        title: s.title,
+                        status: s.status,
+                        result: s.result,
+                    })
+                    .collect(),
+                mission_id,
+                thread_id: None,
+            },
         };
 
         let _ = tx.send(event).await;
@@ -665,26 +778,49 @@ mod tests {
     use ironclaw_tui::TuiUserMessage;
 
     #[test]
+    fn extract_tool_preview_extracts_json_content() {
+        let raw = r#"{"content": "fn main() {\n    println!(\"hello\");\n}", "lines_shown": 3}"#;
+        let result = super::extract_tool_preview("read_file", raw);
+        assert!(result.starts_with("fn main()"));
+        assert!(!result.contains("lines_shown"));
+    }
+
+    #[test]
+    fn extract_tool_preview_passes_through_non_json() {
+        let raw = "running 5 tests\ntest result: ok";
+        let result = super::extract_tool_preview("shell", raw);
+        assert_eq!(result, raw);
+    }
+
+    #[test]
+    fn extract_tool_preview_extracts_glob_files() {
+        let raw = r#"{"files": ["a.rs", "b.rs"], "count": 2, "truncated": false}"#;
+        let result = super::extract_tool_preview("glob_files", raw);
+        assert_eq!(result, "a.rs\nb.rs");
+    }
+
+    #[test]
+    fn extract_tool_preview_extracts_shell_output() {
+        let raw = r#"{"output": "hello world\nline 2", "exit_code": 0, "success": true}"#;
+        let result = super::extract_tool_preview("shell", raw);
+        assert_eq!(result, "hello world\nline 2");
+    }
+
+    #[test]
     fn resolve_tui_layout_merges_file_and_config() {
         let temp = tempfile::tempdir().expect("tempdir");
         let layout_dir = temp.path().join("tui");
         std::fs::create_dir_all(&layout_dir).expect("layout dir");
-        std::fs::write(
-            layout_dir.join("layout.json"),
-            r#"{"theme":"light","sidebar":{"visible":false,"width_percent":33}}"#,
-        )
-        .expect("layout file");
+        std::fs::write(layout_dir.join("layout.json"), r#"{"theme":"light"}"#)
+            .expect("layout file");
 
         let config = crate::config::TuiChannelConfig {
             theme: "dark".to_string(),
-            sidebar_visible: true,
         };
 
         let layout = super::resolve_tui_layout(&config, temp.path());
 
         assert_eq!(layout.theme, "dark");
-        assert!(layout.sidebar.visible);
-        assert_eq!(layout.sidebar.width_percent, 33);
     }
 
     #[test]

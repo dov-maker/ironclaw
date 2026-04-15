@@ -1,20 +1,25 @@
 //! Conversation widget: renders chat messages with basic markdown.
 
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rat_scrolled::{Scroll, ScrollState};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget};
+use ratatui::widgets::{StatefulWidget, Widget};
 
 use crate::layout::TuiSlot;
 use unicode_width::UnicodeWidthStr;
 
 use crate::render::{
-    collapse_preview, format_tokens, format_tool_duration, render_markdown, truncate, wrap_text,
+    collapse_preview, fit_line_to_width, format_tokens, format_tool_duration, render_markdown,
+    truncate, wrap_text,
 };
 use crate::theme::Theme;
+use crate::widgets::codeblock;
+use crate::widgets::plan;
 
 use super::{AppState, ChatMessage, MessageRole, ToolActivity, ToolStatus, TuiWidget};
 
@@ -30,14 +35,44 @@ const BANNER: &[&str] = &[
 /// Tagline shown beneath the ASCII art banner.
 const BANNER_TAGLINE: &str = "Secure AI Assistant";
 
+/// Number of characters revealed per tick frame during the boot animation.
+const REVEAL_CHARS_PER_FRAME: u16 = 2;
+
+/// Delay (in frames) between each banner line starting its reveal.
+const REVEAL_LINE_STAGGER: u16 = 8;
+
+/// Reveal a banner line with typewriter animation.
+/// Returns the visible portion of `text` based on the current frame and line index.
+fn reveal_text(text: &str, frame: u16, line_idx: u16) -> String {
+    let stagger_offset = line_idx.saturating_mul(REVEAL_LINE_STAGGER);
+    let effective = frame.saturating_sub(stagger_offset);
+    let visible_chars = (effective as usize).saturating_mul(REVEAL_CHARS_PER_FRAME as usize);
+    if visible_chars >= text.len() {
+        text.to_string()
+    } else {
+        let mut result: String = text.chars().take(visible_chars).collect();
+        // Pad with spaces to maintain layout width
+        let remaining = text.chars().count().saturating_sub(visible_chars);
+        result.extend(std::iter::repeat_n(' ', remaining));
+        result
+    }
+}
+
 #[derive(Default)]
 struct ConversationRenderCache {
     usable_width: usize,
     messages: Vec<CachedRenderedMessage>,
-    /// Total content lines computed during last render (used for scroll clamping).
-    total_lines: usize,
-    /// Visible height during last render (used for scroll clamping).
-    visible_height: usize,
+    /// Maps tool blocks to their line ranges in `all_lines`.
+    /// Each entry is (start_idx, end_idx_exclusive, recent_tools_index).
+    tool_regions: Vec<(usize, usize, usize)>,
+    /// Line range for the collapsed/expanded "Used N tools" summary.
+    tool_summary_region: Option<(usize, usize)>,
+    /// Index into `all_lines` for the first visible row on screen.
+    visible_start: usize,
+    /// Whether the first visible row is an overlay (search bar / scroll indicator).
+    has_top_overlay: bool,
+    /// Top Y coordinate of the conversation area on screen.
+    area_y: u16,
 }
 
 struct CachedRenderedMessage {
@@ -55,6 +90,8 @@ impl CachedRenderedMessage {
 pub struct ConversationWidget {
     theme: Theme,
     render_cache: RwLock<ConversationRenderCache>,
+    /// Last computed max scroll offset — written during render, read by scroll logic.
+    last_max_offset: AtomicUsize,
 }
 
 impl ConversationWidget {
@@ -62,7 +99,13 @@ impl ConversationWidget {
         Self {
             theme,
             render_cache: RwLock::new(ConversationRenderCache::default()),
+            last_max_offset: AtomicUsize::new(0),
         }
+    }
+
+    /// Return the last computed max scroll offset (set during render).
+    pub fn last_max_offset(&self) -> usize {
+        self.last_max_offset.load(Ordering::Relaxed)
     }
 }
 
@@ -88,48 +131,107 @@ impl TuiWidget for ConversationWidget {
             self.render_welcome_screen(state, usable_width, &mut all_lines);
         }
 
+        let lines_before_messages = all_lines.len();
         self.append_cached_message_lines(state, usable_width, &mut all_lines);
 
-        // Inline tool calls (current turn only: tools started after last assistant message)
-        let last_assistant_ts = state
+        // Inline tool calls (current turn only: tools started after last user message).
+        // Using the user message timestamp rather than the assistant message
+        // timestamp is critical for the v2 engine where all tool events
+        // arrive before the response message.
+        let last_user_idx = state
             .messages
             .iter()
             .rev()
-            .find(|m| m.role == MessageRole::Assistant)
-            .map(|m| m.timestamp);
-
-        let turn_recent: Vec<&ToolActivity> = state
+            .position(|m| m.role == MessageRole::User)
+            .map(|rev_idx| state.messages.len() - 1 - rev_idx);
+        let last_user_ts = last_user_idx.map(|idx| state.messages[idx].timestamp);
+        let has_assistant_after_last_user = match last_user_idx {
+            Some(idx) => state.messages[idx + 1..]
+                .iter()
+                .any(|m| m.role == MessageRole::Assistant),
+            None => state
+                .messages
+                .iter()
+                .any(|m| m.role == MessageRole::Assistant),
+        };
+        let turn_is_terminal = has_assistant_after_last_user || state.status_text.is_empty();
+        let should_collapse_completed_tools =
+            state.active_tools.is_empty() && !state.is_streaming && turn_is_terminal;
+        let turn_recent: Vec<(usize, &ToolActivity)> = state
             .recent_tools
             .iter()
-            .filter(|t| match last_assistant_ts {
-                Some(ts) => t.started_at > ts,
+            .enumerate()
+            .filter(|(_, t)| match last_user_ts {
+                Some(ts) => t.started_at >= ts,
                 None => true,
             })
             .collect();
 
+        // Build tool lines in a temporary vec so we can splice them into
+        // the correct position (after the last user message, before any
+        // assistant responses from the current turn).
+        let mut tool_lines: Vec<Line<'static>> = Vec::new();
+        let mut tool_regions: Vec<(usize, usize, usize)> = Vec::new();
+        let mut tool_summary_region: Option<(usize, usize)> = None;
+
         if !turn_recent.is_empty() || !state.active_tools.is_empty() {
-            all_lines.push(Line::from(""));
-            for tool in &turn_recent {
-                all_lines.push(self.render_tool_line(tool, usable_width, false));
-                if let Some(ref preview) = tool.result_preview {
-                    let preview_max = usable_width.saturating_sub(8);
-                    let collapsed = collapse_preview(preview, preview_max);
-                    if !collapsed.is_empty() {
-                        all_lines.push(Line::from(vec![
-                            Span::styled("  \u{250A}   ".to_string(), self.theme.dim_style()),
-                            Span::styled("\u{2192} ".to_string(), self.theme.dim_style()),
-                            Span::styled(collapsed, self.theme.dim_style()),
-                        ]));
+            tool_lines.push(Line::from(""));
+            if should_collapse_completed_tools && !turn_recent.is_empty() {
+                let total_duration_ms = turn_recent
+                    .iter()
+                    .filter_map(|(_, tool)| tool.duration_ms)
+                    .sum::<u64>();
+                let failed_count = turn_recent
+                    .iter()
+                    .filter(|(_, tool)| tool.status == ToolStatus::Failed)
+                    .count();
+                let summary_start = tool_lines.len();
+                tool_lines.push(self.render_tool_summary_line(
+                    turn_recent.len(),
+                    failed_count,
+                    total_duration_ms,
+                    usable_width,
+                    state.tool_summary_expanded,
+                ));
+                tool_summary_region = Some((summary_start, tool_lines.len()));
+
+                // Keep failures visible by default. If the summary is expanded,
+                // show every completed tool under it.
+                for (rt_idx, tool) in turn_recent.iter().filter(|(_, tool)| {
+                    state.tool_summary_expanded || tool.status == ToolStatus::Failed
+                }) {
+                    let block_start = tool_lines.len();
+                    if tool.result_preview.is_some() {
+                        let block_lines =
+                            codeblock::render_tool_block(tool, usable_width, &self.theme);
+                        tool_lines.extend(block_lines);
+                    } else {
+                        tool_lines.push(self.render_tool_line(tool, usable_width, false));
                     }
+                    tool_lines.push(Line::from(""));
+                    tool_regions.push((block_start, tool_lines.len(), *rt_idx));
+                }
+            } else {
+                for (rt_idx, tool) in &turn_recent {
+                    let block_start = tool_lines.len();
+                    if tool.result_preview.is_some() {
+                        let block_lines =
+                            codeblock::render_tool_block(tool, usable_width, &self.theme);
+                        tool_lines.extend(block_lines);
+                        tool_lines.push(Line::from(""));
+                    } else {
+                        tool_lines.push(self.render_tool_line(tool, usable_width, false));
+                    }
+                    tool_regions.push((block_start, tool_lines.len(), *rt_idx));
                 }
             }
             for tool in &state.active_tools {
-                all_lines.push(self.render_tool_line(tool, usable_width, true));
+                tool_lines.push(self.render_tool_line(tool, usable_width, true));
                 if let Some(ref preview) = tool.result_preview {
                     let preview_max = usable_width.saturating_sub(8);
                     let collapsed = collapse_preview(preview, preview_max);
                     if !collapsed.is_empty() {
-                        all_lines.push(Line::from(vec![
+                        tool_lines.push(Line::from(vec![
                             Span::styled("  \u{250A}   ".to_string(), self.theme.dim_style()),
                             Span::styled("\u{2192} ".to_string(), self.theme.dim_style()),
                             Span::styled(collapsed, self.theme.dim_style()),
@@ -137,6 +239,47 @@ impl TuiWidget for ConversationWidget {
                     }
                 }
             }
+        }
+
+        // Insert tool lines BEFORE the current turn's assistant messages.
+        // Tools execute before the response, so they should render above it.
+        let tool_insert_pos = if !tool_lines.is_empty() {
+            if let Some(ui) = last_user_idx {
+                let cache = self.render_cache.read().unwrap_or_else(|p| p.into_inner());
+                let mut pos = lines_before_messages;
+                for i in 0..=ui {
+                    if let Some(entry) = cache.messages.get(i) {
+                        pos += entry.lines.len();
+                    }
+                }
+                drop(cache);
+                pos
+            } else {
+                all_lines.len()
+            }
+        } else {
+            all_lines.len()
+        };
+
+        // Offset tool_regions by the actual insert position in all_lines
+        for region in &mut tool_regions {
+            region.0 += tool_insert_pos;
+            region.1 += tool_insert_pos;
+        }
+        if let Some((start, end)) = tool_summary_region.as_mut() {
+            *start += tool_insert_pos;
+            *end += tool_insert_pos;
+        }
+
+        // Splice tool lines into the correct position
+        all_lines.splice(tool_insert_pos..tool_insert_pos, tool_lines);
+
+        // Render active plan inline
+        if let Some(ref plan_state) = state.plan_state {
+            all_lines.push(Line::from(""));
+            let plan_lines =
+                plan::render_plan_block(plan_state, usable_width, state.tick_count, &self.theme);
+            all_lines.extend(plan_lines);
         }
 
         // Show thinking indicator if active (tick interval = 33ms)
@@ -231,22 +374,24 @@ impl TuiWidget for ConversationWidget {
                 .collect();
         }
 
-        // Compute visible window (scroll from bottom)
+        // Compute visible window
         let visible_height = area.height as usize;
         let total_lines = all_lines.len();
+        let max_offset = total_lines.saturating_sub(visible_height);
 
-        // Store for scroll clamping in scroll()
-        if let Ok(mut cache) = self.render_cache.write() {
-            cache.total_lines = total_lines;
-            cache.visible_height = visible_height;
-        }
+        // Store max_offset for scroll clamping outside render
+        self.last_max_offset.store(max_offset, Ordering::Relaxed);
 
-        // Clamp scroll offset to valid range
-        let max_scroll = total_lines.saturating_sub(visible_height);
-        let scroll = (state.scroll_offset as usize).min(max_scroll);
+        // Determine effective scroll offset from AppState
+        let offset = if state.pinned_to_bottom {
+            max_offset
+        } else {
+            state.scroll_offset.min(max_offset)
+        };
 
-        let start = total_lines.saturating_sub(visible_height + scroll);
-        let end = total_lines.saturating_sub(scroll).min(total_lines);
+        let start = offset;
+        let end = (start + visible_height).min(total_lines);
+        let lines_below = max_offset.saturating_sub(offset);
 
         let mut visible: Vec<Line<'static>> = all_lines
             .into_iter()
@@ -255,6 +400,7 @@ impl TuiWidget for ConversationWidget {
             .collect();
 
         // Insert search bar at top of visible area when search is active
+        let has_top_overlay;
         if state.search.active {
             let match_info = format!(
                 "  {}/{}",
@@ -274,8 +420,9 @@ impl TuiWidget for ConversationWidget {
             if visible.len() > visible_height {
                 visible.pop();
             }
-        } else if scroll > 0 && start > 0 {
-            // Scroll position indicator when not at bottom
+            has_top_overlay = true;
+        } else if start > 0 {
+            // Scroll position indicator when not at top
             let indicator = format!("\u{2191} {start} more ");
             let indicator_line = Line::from(vec![
                 Span::styled(
@@ -288,11 +435,23 @@ impl TuiWidget for ConversationWidget {
             if visible.len() > visible_height {
                 visible.pop();
             }
+            has_top_overlay = true;
+        } else {
+            has_top_overlay = false;
         }
 
-        // "↓ N more" indicator at bottom when scrolled up
-        if scroll > 0 {
-            let indicator = format!("\u{2193} {scroll} more \u{2193} End to return ");
+        // Store tool click regions for mouse hit testing
+        if let Ok(mut cache) = self.render_cache.write() {
+            cache.tool_regions = tool_regions;
+            cache.tool_summary_region = tool_summary_region;
+            cache.visible_start = start;
+            cache.has_top_overlay = has_top_overlay;
+            cache.area_y = area.y;
+        }
+
+        // "↓ N more" indicator at bottom when not at the end
+        if lines_below > 0 {
+            let indicator = format!("\u{2193} {lines_below} more \u{2193} End to return ");
             if let Some(last) = visible.last_mut() {
                 let pad_len = (area.width as usize).saturating_sub(indicator.len() + 1);
                 *last = Line::from(vec![
@@ -302,20 +461,25 @@ impl TuiWidget for ConversationWidget {
             }
         }
 
+        let render_width = area.width as usize;
+        let visible: Vec<Line<'static>> = visible
+            .into_iter()
+            .map(|line| fit_line_to_width(line, render_width))
+            .collect();
+
         let paragraph = ratatui::widgets::Paragraph::new(visible);
         paragraph.render(area, buf);
 
         // Render scrollbar when content exceeds viewport
         if total_lines > visible_height {
-            let position = total_lines.saturating_sub(visible_height + scroll);
-            let mut scrollbar_state =
-                ScrollbarState::new(total_lines.saturating_sub(visible_height)).position(position);
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            let mut ss = ScrollState::default();
+            ss.set_offset(offset);
+            ss.set_page_len(visible_height);
+            ss.set_max_offset(max_offset);
+            Scroll::vertical()
                 .begin_symbol(None)
                 .end_symbol(None)
-                .track_symbol(Some("\u{2502}"))
-                .thumb_symbol("\u{2503}");
-            scrollbar.render(area, buf, &mut scrollbar_state);
+                .render(area, buf, &mut ss);
         }
     }
 }
@@ -459,37 +623,9 @@ impl ConversationWidget {
         }
     }
 
-    /// Return a category-specific icon and style for the given tool name.
+    /// Render a single tool call line with a readable name tag.
     ///
-    /// Categories are detected by simple substring matching on the tool name:
-    /// - Shell/Bash (`shell`, `bash`, `exec`) -> `$` in warning/yellow
-    /// - File (`file`, `read`, `write`, `edit`) -> `\u{270E}` in success/green
-    /// - Web/HTTP (`http`, `web`, `fetch`) -> `\u{25CE}` in cyan
-    /// - Memory (`memory`, `search`) -> `\u{25C8}` in magenta
-    /// - Default -> `$` in dim style
-    fn tool_category_icon(&self, tool_name: &str) -> (&'static str, Style) {
-        let name = tool_name.to_lowercase();
-
-        if name.contains("shell") || name.contains("bash") || name.contains("exec") {
-            ("$", self.theme.warning_style())
-        } else if name.contains("file")
-            || name.contains("read")
-            || name.contains("write")
-            || name.contains("edit")
-        {
-            ("\u{270E}", self.theme.success_style()) // ✎
-        } else if name.contains("http") || name.contains("web") || name.contains("fetch") {
-            ("\u{25CE}", Style::default().fg(Color::Cyan)) // ◎
-        } else if name.contains("memory") || name.contains("search") {
-            ("\u{25C8}", Style::default().fg(Color::Magenta)) // ◈
-        } else {
-            ("$", self.theme.dim_style())
-        }
-    }
-
-    /// Render a single tool call line in the Claude Code inline style.
-    ///
-    /// Format: `  \u{250A} icon category_icon  command_text...             1.3s`
+    /// Format: `  ┊ ○ Read  src/main.rs                  1.3s`
     fn render_tool_line(
         &self,
         tool: &ToolActivity,
@@ -501,7 +637,7 @@ impl ConversationWidget {
         } else {
             match tool.status {
                 ToolStatus::Success => ("\u{25CF}", self.theme.success_style()), // ● green
-                ToolStatus::Failed => ("\u{2717}", self.theme.error_style()),    // ✗ red
+                ToolStatus::Failed => ("\u{25CF}", self.theme.error_style()),    // ● red
                 ToolStatus::Running => ("\u{25CB}", self.theme.accent_style()),  // ○ accent
             }
         };
@@ -519,320 +655,213 @@ impl ConversationWidget {
                 .unwrap_or_default()
         };
 
-        // Determine category icon and style from the tool name
-        let (cat_icon, cat_style) = self.tool_category_icon(&tool.name);
-
-        // Build the command description: "cat_icon  detail" or "cat_icon  tool_name"
-        let cmd_text = match &tool.detail {
-            Some(d) => format!("{cat_icon}  {d}"),
-            None => format!("{cat_icon}  {}", tool.name),
+        // Tool display name tag: "Read", "Bash", "Glob", etc.
+        let display_name = codeblock::format_display_name(&tool.name);
+        let is_read = display_name == "Read";
+        let tag_style = if is_read {
+            self.theme.tool_read_dot_style()
+        } else {
+            self.theme.tool_action_dot_style()
         };
 
-        // Layout: "  \u{250A} icon  cmd...  duration"
-        //          ^2  ^2    ^cmd    ^gap ^duration
-        let prefix = format!("  \u{250A} {icon} ");
-        let prefix_width = UnicodeWidthStr::width(prefix.as_str());
+        // Detail text (path, command, query)
+        let detail_text = tool.detail.as_deref().unwrap_or(&tool.name);
+
+        // Layout: "  ┊ ○ Tag  detail...  duration"
+        let prefix_str = format!("  \u{250A} {icon} {display_name} ");
+        let prefix_width = UnicodeWidthStr::width(prefix_str.as_str());
         let duration_width = UnicodeWidthStr::width(duration_text.as_str());
-        let available_for_cmd = usable_width.saturating_sub(prefix_width + duration_width + 2); // 2 for gap
+        let available_for_detail = usable_width.saturating_sub(prefix_width + duration_width + 2);
 
-        let cmd_truncated = truncate(&cmd_text, available_for_cmd);
-        let cmd_width = UnicodeWidthStr::width(cmd_truncated.as_str());
+        let detail_truncated = truncate(detail_text, available_for_detail);
+        let detail_width = UnicodeWidthStr::width(detail_truncated.as_str());
 
-        // Pad between command and duration
         let gap = usable_width
-            .saturating_sub(prefix_width + cmd_width + duration_width)
+            .saturating_sub(prefix_width + detail_width + duration_width)
             .max(1);
         let padding = " ".repeat(gap);
-
-        // Split cmd_truncated into the category icon part and the rest
-        // so we can apply the category style to just the icon.
-        let (styled_icon_part, rest_part) =
-            if cmd_truncated.len() >= cat_icon.len() && cmd_truncated.starts_with(cat_icon) {
-                (
-                    cmd_truncated[..cat_icon.len()].to_string(),
-                    cmd_truncated[cat_icon.len()..].to_string(),
-                )
-            } else {
-                // Truncation cut into the icon; just dim everything
-                (String::new(), cmd_truncated)
-            };
 
         Line::from(vec![
             Span::styled("  \u{250A} ".to_string(), self.theme.dim_style()),
             Span::styled(format!("{icon} "), icon_style),
-            Span::styled(styled_icon_part, cat_style),
-            Span::styled(rest_part, self.theme.dim_style()),
+            Span::styled(
+                format!("{display_name} "),
+                Style::default()
+                    .fg(tag_style.fg.unwrap_or(Color::White))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(detail_truncated, self.theme.dim_style()),
             Span::raw(padding),
             Span::styled(duration_text, self.theme.dim_style()),
         ])
     }
 
-    /// Render the Hermes-style welcome screen with two columns:
-    /// left = ASCII art + model info, right = tools + skills.
+    fn render_tool_summary_line(
+        &self,
+        tool_count: usize,
+        failed_count: usize,
+        total_duration_ms: u64,
+        usable_width: usize,
+        expanded: bool,
+    ) -> Line<'static> {
+        let tool_word = if tool_count == 1 { "tool" } else { "tools" };
+        let summary = if failed_count > 0 {
+            format!("Used {tool_count} {tool_word}, {failed_count} failed")
+        } else {
+            format!("Used {tool_count} {tool_word}")
+        };
+        let duration_text = format!("({})", format_tool_duration(total_duration_ms));
+        let marker = if expanded || failed_count > 0 {
+            "\u{25BE}"
+        } else {
+            "\u{25B8}"
+        };
+        let summary_width =
+            UnicodeWidthStr::width(marker) + 1 + UnicodeWidthStr::width(summary.as_str());
+        let duration_width = UnicodeWidthStr::width(duration_text.as_str());
+        let gap = usable_width
+            .saturating_sub(summary_width + duration_width)
+            .max(1);
+        let summary_style = if failed_count > 0 {
+            self.theme.error_style().add_modifier(Modifier::BOLD)
+        } else {
+            self.theme.dim_style().add_modifier(Modifier::BOLD)
+        };
+
+        Line::from(vec![
+            Span::styled(format!("{marker} "), self.theme.dim_style()),
+            Span::styled(summary, summary_style),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(duration_text, self.theme.dim_style()),
+        ])
+    }
+
+    /// Render the welcome screen: centered banner + system info + compact capabilities.
     fn render_welcome_screen(
         &self,
         state: &AppState,
-        _usable_width: usize,
+        usable_width: usize,
         all_lines: &mut Vec<Line<'static>>,
     ) {
-        let has_tools = !state.welcome_tools.is_empty();
-        let has_skills = !state.welcome_skills.is_empty();
+        let frame = state.welcome_reveal_frame;
 
-        // If no tools/skills data, fall back to simple centered layout
-        if !has_tools && !has_skills {
-            self.render_welcome_simple(state, all_lines);
-            return;
+        // ── Animated ASCII banner ────────────────────────
+        all_lines.push(Line::from(""));
+        for (i, banner_line) in BANNER.iter().enumerate() {
+            let text = reveal_text(banner_line, frame, i as u16);
+            all_lines.push(Line::from(Span::styled(text, self.theme.accent_style())));
         }
+        let tagline = reveal_text(&format!("  {BANNER_TAGLINE}"), frame, BANNER.len() as u16);
+        all_lines.push(Line::from(Span::styled(tagline, self.theme.dim_style())));
+        all_lines.push(Line::from(""));
 
-        // Build left-column lines (banner + metadata)
-        let mut left_lines: Vec<Line<'static>> = Vec::new();
-
-        // ASCII banner
-        for banner_line in BANNER {
-            left_lines.push(Line::from(Span::styled(
-                (*banner_line).to_string(),
-                self.theme.accent_style(),
-            )));
-        }
-        left_lines.push(Line::from(Span::styled(
-            format!("  {BANNER_TAGLINE}"),
-            self.theme.dim_style(),
-        )));
-
-        // Padding between banner and metadata
-        left_lines.push(Line::from(""));
-        left_lines.push(Line::from(""));
-
-        // Left column width: widest banner line + some padding
-        let left_col_width = BANNER
-            .iter()
-            .map(|l| UnicodeWidthStr::width(*l))
-            .max()
-            .unwrap_or(40)
-            + 4;
-        // Max text width inside the left column (minus the 2-char indent)
-        let left_text_max = left_col_width.saturating_sub(2);
-
-        // Model + version
-        let model_text = truncate(&state.model, left_text_max);
-        left_lines.push(Line::from(vec![
+        // ── System info line ─────────────────────────────
+        let ctx_label = format!("{}K ctx", state.context_window / 1000);
+        let mut info_spans = vec![
             Span::styled("  ".to_string(), Style::default()),
-            Span::styled(model_text, self.theme.accent_style()),
-        ]));
-
-        // Workspace path (truncated to fit left column)
-        if !state.workspace_path.is_empty() {
-            let path_text = truncate(&state.workspace_path, left_text_max);
-            left_lines.push(Line::from(vec![
-                Span::styled("  ".to_string(), Style::default()),
-                Span::styled(path_text, self.theme.dim_style()),
-            ]));
-        }
-
-        // Context window
-        let ctx_label = format!("{}K context", state.context_window / 1000);
-        left_lines.push(Line::from(vec![
-            Span::styled("  ".to_string(), Style::default()),
-            Span::styled(ctx_label, self.theme.dim_style()),
-        ]));
-
-        // Session ID
-        let session_id = state.session_start.format("%Y%m%d_%H%M%S").to_string();
-        left_lines.push(Line::from(vec![
-            Span::styled("  Session: ".to_string(), self.theme.dim_style()),
-            Span::styled(session_id, self.theme.dim_style()),
-        ]));
-
-        // Memory / workspace stats
-        if state.memory_count > 0 || !state.identity_files.is_empty() {
-            left_lines.push(Line::from(""));
-
-            if state.memory_count > 0 {
-                left_lines.push(Line::from(vec![
-                    Span::styled("  \u{25C8} ".to_string(), self.theme.accent_style()),
-                    Span::styled(
-                        format!("{} memories", state.memory_count),
-                        self.theme.dim_style(),
-                    ),
-                ]));
-            }
-
-            if !state.identity_files.is_empty() {
-                let files_str = state.identity_files.join(", ");
-                let files_display = truncate(&files_str, left_text_max.saturating_sub(4));
-                left_lines.push(Line::from(vec![
-                    Span::styled("  \u{25CB} ".to_string(), self.theme.accent_style()),
-                    Span::styled(files_display, self.theme.dim_style()),
-                ]));
-            }
-        }
-
-        // Build right-column lines (tools + skills)
-        let mut right_lines: Vec<Line<'static>> = Vec::new();
-
-        // Available Tools heading
-        if has_tools {
-            right_lines.push(Line::from(Span::styled(
-                "Available Tools".to_string(),
-                self.theme.bold_style(),
-            )));
-
-            let max_display = 12;
-            let tool_count = state.welcome_tools.len();
-            for cat in state.welcome_tools.iter().take(max_display) {
-                right_lines.push(Self::format_category_line(
-                    &cat.name,
-                    &cat.tools,
-                    &self.theme,
-                    true,
-                ));
-            }
-            if tool_count > max_display {
-                right_lines.push(Line::from(Span::styled(
-                    format!("(and {} more toolsets...)", tool_count - max_display),
-                    self.theme.dim_style(),
-                )));
-            }
-        }
-
-        // Blank separator
-        if has_tools && has_skills {
-            right_lines.push(Line::from(""));
-        }
-
-        // Available Skills heading
-        if has_skills {
-            right_lines.push(Line::from(Span::styled(
-                "Available Skills".to_string(),
-                self.theme.bold_style(),
-            )));
-
-            let max_display = 20;
-            let skill_count = state.welcome_skills.len();
-            for cat in state.welcome_skills.iter().take(max_display) {
-                right_lines.push(Self::format_category_line(
-                    &cat.name,
-                    &cat.skills,
-                    &self.theme,
-                    false,
-                ));
-            }
-            if skill_count > max_display {
-                right_lines.push(Line::from(Span::styled(
-                    format!("(and {} more...)", skill_count - max_display),
-                    self.theme.dim_style(),
-                )));
-            }
-        }
-
-        // Footer summary
-        let total_tools: usize = state.welcome_tools.iter().map(|c| c.tools.len()).sum();
-        let total_skills: usize = state.welcome_skills.iter().map(|c| c.skills.len()).sum();
-        right_lines.push(Line::from(""));
-        let mut footer_spans = vec![
-            Span::styled(format!("{total_tools} tools"), self.theme.accent_style()),
+            Span::styled(state.model.clone(), self.theme.accent_style()),
             Span::styled("  \u{00B7}  ".to_string(), self.theme.dim_style()),
-            Span::styled(format!("{total_skills} skills"), self.theme.accent_style()),
+            Span::styled(ctx_label, self.theme.dim_style()),
         ];
-        if state.memory_count > 0 {
-            footer_spans.push(Span::styled(
+        if !state.workspace_path.is_empty() {
+            let max_path = usable_width.saturating_sub(40).min(40);
+            let path = truncate(&state.workspace_path, max_path);
+            info_spans.push(Span::styled(
                 "  \u{00B7}  ".to_string(),
                 self.theme.dim_style(),
             ));
-            footer_spans.push(Span::styled(
-                format!("{} memories", state.memory_count),
-                self.theme.accent_style(),
-            ));
+            info_spans.push(Span::styled(path, self.theme.dim_style()));
         }
-        footer_spans.push(Span::styled(
-            "  \u{00B7}  ".to_string(),
-            self.theme.dim_style(),
-        ));
-        footer_spans.push(Span::styled(
-            "/help for commands".to_string(),
-            self.theme.dim_style(),
-        ));
-        right_lines.push(Line::from(footer_spans));
+        all_lines.push(Line::from(info_spans));
 
-        // Compose two columns side-by-side
-        let total_rows = left_lines.len().max(right_lines.len());
-
-        for row in 0..total_rows {
-            let left = left_lines.get(row);
-            let right = right_lines.get(row);
-
-            match (left, right) {
-                (Some(l), Some(r)) => {
-                    // Compute visual width of left line
-                    let left_visual: usize = l
-                        .spans
-                        .iter()
-                        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-                        .sum();
-                    let padding_needed = left_col_width.saturating_sub(left_visual);
-
-                    let mut spans: Vec<Span<'static>> = Vec::new();
-                    for s in &l.spans {
-                        spans.push(Span::styled(s.content.to_string(), s.style));
-                    }
-                    spans.push(Span::raw(" ".repeat(padding_needed)));
-                    for s in &r.spans {
-                        spans.push(Span::styled(s.content.to_string(), s.style));
-                    }
-                    all_lines.push(Line::from(spans));
-                }
-                (Some(l), None) => {
-                    let spans: Vec<Span<'static>> = l
-                        .spans
-                        .iter()
-                        .map(|s| Span::styled(s.content.to_string(), s.style))
-                        .collect();
-                    all_lines.push(Line::from(spans));
-                }
-                (None, Some(r)) => {
-                    let mut spans = vec![Span::raw(" ".repeat(left_col_width))];
-                    for s in &r.spans {
-                        spans.push(Span::styled(s.content.to_string(), s.style));
-                    }
-                    all_lines.push(Line::from(spans));
-                }
-                (None, None) => {}
+        // ── Identity & memory ────────────────────────────
+        if state.memory_count > 0 || !state.identity_files.is_empty() {
+            let mut meta_spans = vec![Span::styled("  ".to_string(), Style::default())];
+            if state.memory_count > 0 {
+                meta_spans.push(Span::styled(
+                    format!("\u{25C8} {} memories", state.memory_count),
+                    self.theme.dim_style(),
+                ));
             }
+            if !state.identity_files.is_empty() {
+                if state.memory_count > 0 {
+                    meta_spans.push(Span::styled(
+                        "  \u{00B7}  ".to_string(),
+                        self.theme.dim_style(),
+                    ));
+                }
+                meta_spans.push(Span::styled(
+                    format!("\u{25CB} {}", state.identity_files.join(", ")),
+                    self.theme.dim_style(),
+                ));
+            }
+            all_lines.push(Line::from(meta_spans));
         }
 
-        // Trailing blank line
+        // ── Separator ────────────────────────────────────
+        let sep_width = usable_width.min(60);
         all_lines.push(Line::from(""));
-    }
-
-    /// Simple welcome screen (no tools/skills data).
-    fn render_welcome_simple(&self, state: &AppState, all_lines: &mut Vec<Line<'static>>) {
-        for banner_line in BANNER {
-            all_lines.push(Line::from(Span::styled(
-                (*banner_line).to_string(),
-                self.theme.accent_style(),
-            )));
-        }
         all_lines.push(Line::from(Span::styled(
-            format!("  {BANNER_TAGLINE}"),
+            format!("  {}", "\u{2500}".repeat(sep_width)),
             self.theme.dim_style(),
         )));
         all_lines.push(Line::from(""));
 
-        let context_label = format!("{} context", format_tokens(state.context_window));
-        all_lines.push(Line::from(vec![
-            Span::styled("  IronClaw".to_string(), self.theme.accent_style()),
-            Span::styled(format!(" v{}", state.version), self.theme.accent_style()),
-            Span::styled("  \u{00B7}  ".to_string(), self.theme.dim_style()),
-            Span::styled(state.model.clone(), self.theme.dim_style()),
-            Span::styled("  \u{00B7}  ".to_string(), self.theme.dim_style()),
-            Span::styled(context_label, self.theme.dim_style()),
-        ]));
+        // ── Capabilities summary (compact) ───────────────
+        let has_tools = !state.welcome_tools.is_empty();
+        let has_skills = !state.welcome_skills.is_empty();
 
-        let time_str = state.session_start.format("%H:%M UTC").to_string();
-        all_lines.push(Line::from(Span::styled(
-            format!("  Session started {time_str}"),
-            self.theme.dim_style(),
-        )));
+        if has_tools {
+            let total_tools: usize = state.welcome_tools.iter().map(|c| c.tools.len()).sum();
+            let cat_names: Vec<String> = state
+                .welcome_tools
+                .iter()
+                .take(8)
+                .map(|c| c.name.clone())
+                .collect();
+            let more = if state.welcome_tools.len() > 8 {
+                format!(" +{}", state.welcome_tools.len() - 8)
+            } else {
+                String::new()
+            };
+            all_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  \u{25B8} {total_tools} tools"),
+                    self.theme.accent_style(),
+                ),
+                Span::styled(
+                    format!("  {}{more}", cat_names.join(" \u{00B7} ")),
+                    self.theme.dim_style(),
+                ),
+            ]));
+        }
+
+        if has_skills {
+            let total_skills: usize = state.welcome_skills.iter().map(|c| c.skills.len()).sum();
+            let cat_names: Vec<String> = state
+                .welcome_skills
+                .iter()
+                .take(8)
+                .map(|c| c.name.clone())
+                .collect();
+            let more = if state.welcome_skills.len() > 8 {
+                format!(" +{}", state.welcome_skills.len() - 8)
+            } else {
+                String::new()
+            };
+            all_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  \u{25B8} {total_skills} skills"),
+                    self.theme.accent_style(),
+                ),
+                Span::styled(
+                    format!("  {}{more}", cat_names.join(" \u{00B7} ")),
+                    self.theme.dim_style(),
+                ),
+            ]));
+        }
+
+        // ── Prompt ───────────────────────────────────────
         all_lines.push(Line::from(""));
         all_lines.push(Line::from(vec![
             Span::styled(
@@ -843,55 +872,243 @@ impl ConversationWidget {
         ]));
     }
 
-    /// Format a "category: item1, item2, item3, ..." line.
-    fn format_category_line(
-        name: &str,
-        items: &[String],
-        theme: &Theme,
-        is_tool: bool,
-    ) -> Line<'static> {
-        let label_style = if is_tool {
-            theme.warning_style()
-        } else {
-            theme.accent_style()
-        };
+    /// Returns the index into `state.recent_tools` if the given screen row
+    /// falls within a rendered tool block. Used for click-to-expand.
+    pub fn tool_index_at_row(&self, row: u16) -> Option<usize> {
+        let cache = self.render_cache.read().ok()?;
 
-        let mut items_str = items.join(", ");
-        // Truncate if too long
-        if items_str.len() > 60 {
-            items_str.truncate(57);
-            items_str.push_str("...");
+        if row < cache.area_y {
+            return None;
         }
 
-        Line::from(vec![
-            Span::styled(format!("{name}: "), label_style),
-            Span::styled(items_str, theme.dim_style()),
-        ])
+        let offset = (row - cache.area_y) as usize;
+        if cache.has_top_overlay && offset == 0 {
+            return None;
+        }
+
+        let all_lines_idx = if cache.has_top_overlay {
+            cache.visible_start + offset - 1
+        } else {
+            cache.visible_start + offset
+        };
+
+        cache
+            .tool_regions
+            .iter()
+            .find(|(s, e, _)| all_lines_idx >= *s && all_lines_idx < *e)
+            .map(|(_, _, idx)| *idx)
+    }
+
+    /// Returns true if the given screen row hits the "Used N tools" summary.
+    pub fn tool_summary_at_row(&self, row: u16) -> bool {
+        let Ok(cache) = self.render_cache.read() else {
+            return false;
+        };
+
+        if row < cache.area_y {
+            return false;
+        }
+
+        let offset = (row - cache.area_y) as usize;
+        if cache.has_top_overlay && offset == 0 {
+            return false;
+        }
+
+        let all_lines_idx = if cache.has_top_overlay {
+            cache.visible_start + offset - 1
+        } else {
+            cache.visible_start + offset
+        };
+
+        cache
+            .tool_summary_region
+            .is_some_and(|(start, end)| all_lines_idx >= start && all_lines_idx < end)
     }
 
     /// Handle scroll up/down with clamping and auto-follow management.
-    pub fn scroll(&self, state: &mut AppState, delta: i16) {
-        let max_scroll = {
-            let cache = match self.render_cache.read() {
-                Ok(c) => c,
-                Err(p) => p.into_inner(),
-            };
-            cache.total_lines.saturating_sub(cache.visible_height) as u16
-        };
-
+    pub fn scroll(state: &mut AppState, delta: i16) {
+        if state.pinned_to_bottom {
+            state.scroll_offset = state.max_scroll_offset;
+        }
         if delta < 0 {
-            // Scrolling up
+            // Scrolling up (show earlier content)
             state.scroll_offset = state
                 .scroll_offset
-                .saturating_add(delta.unsigned_abs())
-                .min(max_scroll);
+                .saturating_sub(delta.unsigned_abs() as usize);
             state.pinned_to_bottom = false;
         } else {
-            // Scrolling down
-            state.scroll_offset = state.scroll_offset.saturating_sub(delta as u16);
-            if state.scroll_offset == 0 {
+            // Scrolling down (show later content)
+            state.scroll_offset = state
+                .scroll_offset
+                .saturating_add(delta as usize)
+                .min(state.max_scroll_offset);
+            if state.scroll_offset >= state.max_scroll_offset {
                 state.pinned_to_bottom = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer_text(buf: &Buffer, area: Rect) -> String {
+        let mut lines = Vec::new();
+        for y in area.y..area.y + area.height {
+            let mut line = String::new();
+            for x in area.x..area.x + area.width {
+                line.push_str(buf[(x, y)].symbol());
+            }
+            lines.push(line);
+        }
+        lines.join("\n")
+    }
+
+    fn recent_tool(status: ToolStatus) -> ToolActivity {
+        ToolActivity {
+            call_id: Some("call-1".to_string()),
+            name: "grep".to_string(),
+            started_at: chrono::Utc::now(),
+            duration_ms: Some(12),
+            status,
+            detail: Some("query".to_string()),
+            result_preview: Some("tool preview body".to_string()),
+            expanded: status == ToolStatus::Failed,
+        }
+    }
+
+    fn state_with_messages(messages: Vec<ChatMessage>, tool: ToolActivity) -> AppState {
+        AppState {
+            messages,
+            recent_tools: vec![tool],
+            ..AppState::default()
+        }
+    }
+
+    fn message(role: MessageRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            content: content.to_string(),
+            timestamp: chrono::Utc::now(),
+            cost_summary: None,
+        }
+    }
+
+    #[test]
+    fn conversation_renders_thinking_status_after_submit() {
+        let widget = ConversationWidget::new(Theme::dark());
+        let state = AppState {
+            messages: vec![message(MessageRole::User, "still there?")],
+            status_text: "Thinking...".to_string(),
+            pinned_to_bottom: true,
+            ..AppState::default()
+        };
+        let area = Rect::new(0, 0, 80, 8);
+        let mut buf = Buffer::empty(area);
+
+        widget.render(area, &mut buf, &state);
+
+        let text = buffer_text(&buf, area);
+        assert!(text.contains("Thinking..."));
+    }
+
+    #[test]
+    fn completed_tools_stay_expanded_until_assistant_response() {
+        let widget = ConversationWidget::new(Theme::dark());
+        let state = state_with_messages(
+            vec![message(MessageRole::User, "search")],
+            recent_tool(ToolStatus::Success),
+        );
+        let state = AppState {
+            status_text: "Thinking...".to_string(),
+            ..state
+        };
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+
+        widget.render(area, &mut buf, &state);
+
+        let text = buffer_text(&buf, area);
+        assert!(text.contains("tool preview body"));
+        assert!(!text.contains("Used 1 tool"));
+    }
+
+    #[test]
+    fn completed_tools_collapse_after_terminal_status_without_assistant_response() {
+        let widget = ConversationWidget::new(Theme::dark());
+        let state = state_with_messages(
+            vec![message(MessageRole::User, "search")],
+            recent_tool(ToolStatus::Success),
+        );
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+
+        widget.render(area, &mut buf, &state);
+
+        let text = buffer_text(&buf, area);
+        assert!(text.contains("Used 1 tool"));
+        assert!(!text.contains("tool preview body"));
+    }
+
+    #[test]
+    fn completed_tools_collapse_after_assistant_response() {
+        let widget = ConversationWidget::new(Theme::dark());
+        let state = state_with_messages(
+            vec![
+                message(MessageRole::User, "search"),
+                message(MessageRole::Assistant, "done"),
+            ],
+            recent_tool(ToolStatus::Success),
+        );
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+
+        widget.render(area, &mut buf, &state);
+
+        let text = buffer_text(&buf, area);
+        assert!(text.contains("Used 1 tool"));
+        assert!(!text.contains("tool preview body"));
+    }
+
+    #[test]
+    fn completed_tools_show_details_when_summary_is_expanded() {
+        let widget = ConversationWidget::new(Theme::dark());
+        let mut state = state_with_messages(
+            vec![
+                message(MessageRole::User, "search"),
+                message(MessageRole::Assistant, "done"),
+            ],
+            recent_tool(ToolStatus::Success),
+        );
+        state.tool_summary_expanded = true;
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+
+        widget.render(area, &mut buf, &state);
+
+        let text = buffer_text(&buf, area);
+        assert!(text.contains("Used 1 tool"));
+        assert!(text.contains("tool preview body"));
+    }
+
+    #[test]
+    fn conversation_render_clamps_overlong_tool_lines() {
+        let widget = ConversationWidget::new(Theme::dark());
+        let user_message = message(MessageRole::User, "read it");
+        let mut tool = recent_tool(ToolStatus::Success);
+        tool.name = "read_file".to_string();
+        tool.started_at = user_message.timestamp + chrono::Duration::milliseconds(1);
+        tool.detail = Some("a/very/long/path/that/would/otherwise/span/across/the/terminal/and/bleed/into/other/ui".to_string());
+
+        let state = state_with_messages(vec![user_message], tool);
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+
+        widget.render(area, &mut buf, &state);
+
+        let text = buffer_text(&buf, area);
+        assert!(text.contains("..."));
+        assert!(!text.contains("bleed/into/other/ui"));
     }
 }

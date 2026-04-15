@@ -6,22 +6,27 @@
 //! events.
 
 pub mod approval;
+pub mod codeblock;
 pub mod command_palette;
 pub mod conversation;
+pub mod dashboard;
 pub mod header;
 pub mod help_overlay;
 pub mod input_box;
 pub mod logs;
 pub mod model_picker;
+pub mod plan;
 pub mod registry;
+pub mod settings;
 pub mod status_bar;
 pub mod tab_bar;
 pub mod thread_list;
 pub mod thread_picker;
-pub mod tool_panel;
+pub mod work_sidebar;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use std::cmp::Ordering;
 
 use crate::event::LogRingBuffer;
 use crate::layout::TuiSlot;
@@ -34,7 +39,9 @@ use model_picker::ModelPickerState;
 pub enum ActiveTab {
     #[default]
     Conversation,
+    Dashboard,
     Logs,
+    Settings,
 }
 
 /// Shared application state visible to all widgets.
@@ -61,14 +68,17 @@ pub struct AppState {
     /// Conversation messages.
     pub messages: Vec<ChatMessage>,
 
-    /// Scroll offset in the conversation (0 = bottom / most recent).
-    pub scroll_offset: u16,
-
     /// Whether the conversation auto-scrolls to follow new content.
     pub pinned_to_bottom: bool,
 
-    /// Maximum valid scroll offset (set during render).
-    pub max_scroll_offset: u16,
+    /// Conversation scroll offset (top-anchored: 0 = top of content).
+    pub scroll_offset: usize,
+
+    /// Maximum scroll offset for conversation (total_lines - visible_height).
+    pub max_scroll_offset: usize,
+
+    /// Logs scroll offset (top-anchored: 0 = top of content).
+    pub log_scroll: usize,
 
     /// Last known conversation area height in rows (set during render).
     pub conversation_height: u16,
@@ -78,6 +88,13 @@ pub struct AppState {
 
     /// Recently completed tools.
     pub recent_tools: Vec<ToolActivity>,
+
+    /// Whether the current turn's completed tool summary is expanded.
+    pub tool_summary_expanded: bool,
+
+    /// Buffered previews for tool results whose ToolStarted was dropped
+    /// (broadcast lag or batched CodeAct). Keyed by (name, call_id).
+    pub orphaned_previews: std::collections::HashMap<(String, Option<String>), String>,
 
     /// Active threads (session-level, used by /resume picker).
     pub threads: Vec<ThreadInfo>,
@@ -100,9 +117,6 @@ pub struct AppState {
     /// Whether a response is currently streaming.
     pub is_streaming: bool,
 
-    /// Whether the sidebar is visible.
-    pub sidebar_visible: bool,
-
     /// Pending approval request (if any).
     pub pending_approval: Option<ApprovalRequest>,
 
@@ -112,11 +126,14 @@ pub struct AppState {
     /// Currently active main content tab.
     pub active_tab: ActiveTab,
 
+    /// Settings browser/editor state.
+    pub settings: SettingsState,
+
+    /// Whether the optional chat work sidebar is visible.
+    pub work_sidebar_visible: bool,
+
     /// Ring buffer of captured log entries.
     pub log_entries: LogRingBuffer,
-
-    /// Scroll offset in the logs view (0 = bottom / most recent).
-    pub log_scroll: u16,
 
     /// Maximum context window size in tokens for the active model.
     pub context_window: u64,
@@ -179,7 +196,7 @@ pub struct AppState {
     /// Identity files loaded at startup (e.g. "AGENTS.md", "SOUL.md").
     pub identity_files: Vec<String>,
 
-    /// Whether the help overlay (F1) is visible.
+    /// Whether the help overlay is visible.
     pub help_visible: bool,
 
     /// Log level filter for the Logs tab.
@@ -191,17 +208,77 @@ pub struct AppState {
     /// Tool detail modal (Ctrl+E).
     pub tool_detail_modal: Option<ToolDetailModal>,
 
+    /// Expanded dashboard panel modal (click panel title to expand).
+    pub expanded_dashboard_panel: Option<DashboardPanelModal>,
+
+    /// Identity file viewer modal.
+    pub identity_file_modal: Option<IdentityFileModal>,
+
+    /// Identity file contents loaded at startup: (filename, content).
+    pub identity_file_contents: Vec<(String, String)>,
+
+    /// Memory entries for the Learnings panel.
+    pub memory_entries: Vec<MemoryEntry>,
+
     /// Images pasted via Ctrl+V, pending submission with the next message.
     pub pending_attachments: Vec<crate::event::TuiAttachment>,
 
     /// Pending thread picker (from /resume).
     pub pending_thread_picker: Option<ThreadPickerState>,
 
+    /// Pending thread-history hydration after selecting from /resume.
+    pub pending_thread_history: Option<PendingThreadHistory>,
+
     /// Last rendered terminal snapshot for text selection and copy.
     pub screen_snapshot: ScreenSnapshot,
 
     /// Active text selection in the rendered TUI.
     pub text_selection: Option<TextSelection>,
+
+    /// Skills activated this session (deduplicated names).
+    pub activated_skills: Vec<String>,
+
+    /// Dashboard introspection data.
+    pub dashboard: DashboardData,
+
+    /// Animation frame counter for welcome screen gradient reveal.
+    pub welcome_reveal_frame: u16,
+
+    /// Active plan state (inline checklist display).
+    pub plan_state: Option<PlanState>,
+}
+
+/// Data for the Dashboard introspection tab.
+#[derive(Debug, Clone, Default)]
+pub struct DashboardData {
+    /// Memory usage: (current_bytes, max_bytes).
+    pub memory_capacity: Option<(u64, u64)>,
+    /// Number of memory entries by category: (category_name, count).
+    pub memory_categories: Vec<(String, usize)>,
+    /// Total memory entry count.
+    pub total_memories: usize,
+    /// Session history: (session_label, message_count, tool_calls, tokens).
+    pub session_history: Vec<SessionSummary>,
+    /// Token usage over time as sparkline data points (most recent last).
+    pub token_sparkline: Vec<u64>,
+    /// Tool usage frequency: (tool_name, call_count).
+    pub tool_frequency: Vec<(String, usize)>,
+    /// Skills summary: (total, custom_count, builtin_count).
+    pub skills_summary: Option<(usize, usize, usize)>,
+    /// Identity files loaded.
+    pub identity_files: Vec<String>,
+    /// Routine statuses for the routine monitor panel.
+    pub routines: Vec<RoutineInfo>,
+}
+
+/// Summary of a past session for the dashboard.
+#[derive(Debug, Clone)]
+pub struct SessionSummary {
+    pub label: String,
+    pub message_count: usize,
+    pub tool_calls: usize,
+    pub tokens: u64,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 
 /// State for the thread resume picker modal.
@@ -211,6 +288,109 @@ pub struct ThreadPickerState {
     pub threads: Vec<crate::event::ThreadEntry>,
     /// Currently selected index.
     pub selected: usize,
+}
+
+/// Tracks a requested thread switch until the history hydration event arrives.
+#[derive(Debug, Clone)]
+pub struct PendingThreadHistory {
+    pub thread_id: String,
+    pub requested_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A setting row displayed and edited in the Settings tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingEntry {
+    pub path: String,
+    pub value: String,
+    pub default_value: String,
+    pub source: String,
+    pub sensitive: bool,
+}
+
+impl SettingEntry {
+    pub fn new(path: impl Into<String>, value: impl Into<String>) -> Self {
+        let value = value.into();
+        Self {
+            path: path.into(),
+            default_value: value.clone(),
+            value,
+            source: "default".to_string(),
+            sensitive: false,
+        }
+    }
+}
+
+/// Mutable UI state for the Settings tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsState {
+    pub entries: Vec<SettingEntry>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub visible_rows: usize,
+    pub editing: bool,
+    pub edit_value: String,
+}
+
+impl SettingsState {
+    pub fn set_entries(&mut self, mut entries: Vec<SettingEntry>) {
+        entries.sort_by(|a, b| match a.path.cmp(&b.path) {
+            Ordering::Equal => a.source.cmp(&b.source),
+            other => other,
+        });
+        self.entries = entries;
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+        self.scroll = self.scroll.min(self.entries.len().saturating_sub(1));
+        self.ensure_selected_visible();
+    }
+
+    pub fn selected_entry(&self) -> Option<&SettingEntry> {
+        self.entries.get(self.selected)
+    }
+
+    pub fn selected_entry_mut(&mut self) -> Option<&mut SettingEntry> {
+        self.entries.get_mut(self.selected)
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        let max = self.entries.len().saturating_sub(1) as isize;
+        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
+        self.ensure_selected_visible();
+    }
+
+    pub fn page(&mut self, delta: isize) {
+        let page = self.visible_rows.max(1) as isize;
+        self.move_selection(delta.saturating_mul(page));
+    }
+
+    pub fn start_editing(&mut self) {
+        if let Some(entry) = self.selected_entry() {
+            self.edit_value = if entry.sensitive {
+                String::new()
+            } else {
+                entry.value.clone()
+            };
+            self.editing = true;
+        }
+    }
+
+    pub fn cancel_editing(&mut self) {
+        self.editing = false;
+        self.edit_value.clear();
+    }
+
+    pub fn ensure_selected_visible(&mut self) {
+        let rows = self.visible_rows.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + rows {
+            self.scroll = self.selected.saturating_sub(rows.saturating_sub(1));
+        }
+    }
 }
 
 impl Default for AppState {
@@ -223,12 +403,15 @@ impl Default for AppState {
             total_output_tokens: 0,
             total_cost_usd: "$0.00".to_string(),
             messages: Vec::new(),
-            scroll_offset: 0,
             pinned_to_bottom: true,
+            scroll_offset: 0,
             max_scroll_offset: 0,
+            log_scroll: 0,
             conversation_height: 0,
             active_tools: Vec::new(),
             recent_tools: Vec::new(),
+            tool_summary_expanded: false,
+            orphaned_previews: std::collections::HashMap::new(),
             threads: Vec::new(),
             engine_threads: Vec::new(),
             current_thread_id: None,
@@ -236,12 +419,12 @@ impl Default for AppState {
             routines: Vec::new(),
             status_text: String::new(),
             is_streaming: false,
-            sidebar_visible: true,
             pending_approval: None,
             should_quit: false,
             active_tab: ActiveTab::default(),
+            settings: SettingsState::default(),
+            work_sidebar_visible: true,
             log_entries: LogRingBuffer::new(500),
-            log_scroll: 0,
             context_window: 128_000,
             command_palette: CommandPaletteState::default(),
             model_picker: ModelPickerState::default(),
@@ -267,10 +450,19 @@ impl Default for AppState {
             log_level_filter: LogLevelFilter::default(),
             toasts: Vec::new(),
             tool_detail_modal: None,
+            expanded_dashboard_panel: None,
+            identity_file_modal: None,
+            identity_file_contents: Vec::new(),
+            memory_entries: Vec::new(),
             pending_attachments: Vec::new(),
             pending_thread_picker: None,
+            pending_thread_history: None,
             screen_snapshot: ScreenSnapshot::default(),
             text_selection: None,
+            activated_skills: Vec::new(),
+            dashboard: DashboardData::default(),
+            welcome_reveal_frame: 0,
+            plan_state: None,
         }
     }
 }
@@ -345,6 +537,8 @@ pub struct ToolActivity {
     pub detail: Option<String>,
     /// Brief preview of the tool's output.
     pub result_preview: Option<String>,
+    /// Whether the inline code block is expanded (default: false).
+    pub expanded: bool,
 }
 
 /// Tool execution status.
@@ -574,6 +768,49 @@ pub enum ToastKind {
     Error,
 }
 
+/// Which dashboard panel is expanded (if any).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DashboardPanel {
+    TokenUsage,
+    TopTools,
+    System,
+    Workspace,
+    Jobs,
+    Threads,
+    Skills,
+    Learnings,
+    Missions,
+}
+
+/// State for an expanded dashboard panel modal.
+#[derive(Debug, Clone)]
+pub struct DashboardPanelModal {
+    pub panel: DashboardPanel,
+    pub scroll: u16,
+}
+
+/// Modal for viewing an identity file's content.
+#[derive(Debug, Clone)]
+pub struct IdentityFileModal {
+    /// File name (e.g. "AGENTS.md").
+    pub name: String,
+    /// File content.
+    pub content: String,
+    /// Scroll offset within the modal.
+    pub scroll: u16,
+}
+
+/// A single memory entry for the Learnings panel.
+#[derive(Debug, Clone)]
+pub struct MemoryEntry {
+    /// Document path (e.g. "daily/2025-05-01.md").
+    pub path: String,
+    /// First ~100 chars of content for preview.
+    pub snippet: String,
+    /// Last updated timestamp.
+    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// Modal showing full tool output, scrollable.
 #[derive(Debug, Clone)]
 pub struct ToolDetailModal {
@@ -583,6 +820,111 @@ pub struct ToolDetailModal {
     pub content: String,
     /// Scroll offset within the modal.
     pub scroll: u16,
+}
+
+/// Status of an individual plan step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+impl PlanStepStatus {
+    /// Parse from a status string (case-insensitive).
+    pub fn parse_status(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "in_progress" | "inprogress" | "running" => Self::InProgress,
+            "completed" | "done" => Self::Completed,
+            "failed" | "error" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+
+    /// Icon character for this status.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Pending => "\u{25CB}",    // ○
+            Self::InProgress => "\u{25D0}", // ◐ (base; caller animates)
+            Self::Completed => "\u{25CF}",  // ●
+            Self::Failed => "\u{2715}",     // ✕
+        }
+    }
+}
+
+/// Overall plan status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStatus {
+    Draft,
+    Approved,
+    Executing,
+    Completed,
+    Failed,
+}
+
+impl PlanStatus {
+    /// Parse from a status string (case-insensitive).
+    pub fn parse_status(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "approved" => Self::Approved,
+            "executing" | "running" | "in_progress" => Self::Executing,
+            "completed" | "done" => Self::Completed,
+            "failed" | "error" => Self::Failed,
+            _ => Self::Draft,
+        }
+    }
+
+    /// Human-readable label for the status badge.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Draft => "DRAFT",
+            Self::Approved => "APPROVED",
+            Self::Executing => "EXECUTING",
+            Self::Completed => "COMPLETED",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    /// Whether this is a terminal state (no more updates expected).
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed)
+    }
+}
+
+/// A single step in a plan.
+#[derive(Debug, Clone)]
+pub struct PlanStep {
+    pub index: usize,
+    pub title: String,
+    pub status: PlanStepStatus,
+    pub result: Option<String>,
+}
+
+/// Active plan tracked by the TUI.
+#[derive(Debug, Clone)]
+pub struct PlanState {
+    pub plan_id: String,
+    pub title: String,
+    pub status: PlanStatus,
+    pub steps: Vec<PlanStep>,
+    pub mission_id: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl PlanState {
+    /// Number of completed steps.
+    pub fn completed_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.status == PlanStepStatus::Completed)
+            .count()
+    }
+
+    /// Whether the plan is in a terminal state.
+    pub fn is_terminal(&self) -> bool {
+        self.status.is_terminal()
+    }
 }
 
 /// Search state for Ctrl+F in conversation.

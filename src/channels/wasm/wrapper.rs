@@ -4023,7 +4023,8 @@ fn status_to_wit(
         | StatusUpdate::CostGuard { .. }
         | StatusUpdate::ThreadList { .. }
         | StatusUpdate::EngineThreadList { .. }
-        | StatusUpdate::ConversationHistory { .. } => return None,
+        | StatusUpdate::ConversationHistory { .. }
+        | StatusUpdate::PlanUpdate { .. } => return None,
         StatusUpdate::ReasoningUpdate {
             narrative,
             decisions,
