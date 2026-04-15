@@ -165,22 +165,21 @@ impl McpServerConfig {
             });
         }
 
-        // Allowlist: alphanumeric, dash, underscore.
-        // Rejects shell metacharacters (;|&`$), path separators (/\),
-        // dots (LLM providers require tool names match ^[a-zA-Z0-9_-]+$
-        // and server names are used as tool name prefixes), null bytes,
-        // spaces, and other dangerous characters that could cause injection
-        // when names are interpolated into secret keys, tool name prefixes,
-        // or provider tags.
+        // Allowlist: lowercase alphanumeric, dash, underscore.
+        // Uppercase is rejected because canonicalize_extension_name()
+        // (extensions/naming.rs) only accepts lowercase — uppercase names
+        // pass validation but are silently dropped at runtime.
+        // Also rejects shell metacharacters (;|&`$), path separators (/\),
+        // dots, null bytes, spaces, and other dangerous characters.
         if !self
             .name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
         {
             return Err(ConfigError::InvalidConfig {
                 reason: format!(
                     "Server name '{}' contains invalid characters \
-                     (only alphanumeric, dash, underscore are allowed)",
+                     (only lowercase alphanumeric, dash, underscore are allowed)",
                     self.name
                 ),
             });
@@ -570,7 +569,10 @@ pub async fn load_mcp_servers_from(path: impl AsRef<Path>) -> Result<McpServersF
     // warning instead of failing the entire config — this prevents legacy
     // names (e.g. "My Server") from disabling all MCP integrations after
     // an upgrade that tightened validation.
-    let mut valid = McpServersFile::default();
+    let mut valid = McpServersFile {
+        schema_version: config.schema_version,
+        ..Default::default()
+    };
     for server in &config.servers {
         if let Err(e) = server.validate() {
             tracing::warn!(
@@ -666,7 +668,10 @@ pub async fn load_mcp_servers_from_db(
             // Validate every server on load. Invalid entries are skipped
             // with a warning to avoid breaking all MCP integrations when
             // legacy names don't pass tightened validation.
-            let mut valid = McpServersFile::default();
+            let mut valid = McpServersFile {
+                schema_version: config.schema_version,
+                ..Default::default()
+            };
             for server in &config.servers {
                 if let Err(e) = server.validate() {
                     tracing::warn!(
@@ -1136,8 +1141,8 @@ mod tests {
 
     #[test]
     fn test_server_name_valid_characters_accepted() {
-        // Alphanumeric, dashes, underscores, dots are all valid
-        for name in ["notion", "my-server", "my_server", "MCP-1"] {
+        // Lowercase alphanumeric, dashes, underscores are valid
+        for name in ["notion", "my-server", "my_server", "mcp-1"] {
             let config = McpServerConfig::new(name, "https://mcp.example.com");
             assert!(
                 config.validate().is_ok(),
@@ -1193,6 +1198,21 @@ mod tests {
         // prefixes and LLM providers require ^[a-zA-Z0-9_-]+$
         let config = McpServerConfig::new("server.local", "https://mcp.example.com");
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_server_name_uppercase_rejected() {
+        // Uppercase is rejected because canonicalize_extension_name() only
+        // accepts lowercase — uppercase names pass here but are silently
+        // dropped at runtime by the extension manager.
+        for name in ["MCP-1", "MyServer", "Notion"] {
+            let config = McpServerConfig::new(name, "https://mcp.example.com");
+            assert!(
+                config.validate().is_err(),
+                "Uppercase name '{}' should be rejected",
+                name
+            );
+        }
     }
 
     #[tokio::test]
