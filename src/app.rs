@@ -13,15 +13,17 @@ use crate::agent::SessionManager as AgentSessionManager;
 use crate::channels::web::log_layer::LogBroadcaster;
 use crate::config::Config;
 use crate::context::ContextManager;
-use crate::db::{Database, UserStore};
+use crate::db::Database;
+#[cfg(feature = "wasm-sandbox")]
+use crate::db::UserStore;
 use crate::extensions::ExtensionManager;
 use crate::hooks::HookRegistry;
 use crate::llm::recording::HttpInterceptor;
 use crate::llm::{LlmProvider, RecordingLlm, SessionManager};
 use crate::secrets::SecretsStore;
 use crate::tools::ToolRegistry;
+use crate::tools::credentials::SharedCredentialRegistry;
 use crate::tools::mcp::{McpProcessManager, McpSessionManager};
-use crate::tools::wasm::SharedCredentialRegistry;
 use crate::tools::wasm::WasmToolRuntime;
 use crate::workspace::{EmbeddingCacheConfig, EmbeddingProvider, Workspace};
 use ironclaw_safety::SafetyLayer;
@@ -556,14 +558,13 @@ impl AppBuilder {
         ),
         anyhow::Error,
     > {
-        use crate::tools::wasm::{WasmToolLoader, load_dev_tools};
-
         let mcp_session_manager = Arc::new(McpSessionManager::new());
         let mcp_process_manager = Arc::new(McpProcessManager::new());
 
         // Create WASM tool runtime eagerly so extensions installed after startup
         // (e.g. via the web UI) can still be activated. The tools directory is only
         // needed when loading modules, not for engine initialisation.
+        #[cfg(feature = "wasm-sandbox")]
         let wasm_tool_runtime: Option<Arc<WasmToolRuntime>> = if self.config.wasm.enabled {
             WasmToolRuntime::new(self.config.wasm.to_runtime_config())
                 .map(Arc::new)
@@ -572,9 +573,13 @@ impl AppBuilder {
         } else {
             None
         };
+        #[cfg(not(feature = "wasm-sandbox"))]
+        let wasm_tool_runtime: Option<Arc<WasmToolRuntime>> = None;
 
         // Load WASM tools and MCP servers concurrently
+        #[cfg(feature = "wasm-sandbox")]
         let wasm_tools_future = {
+            use crate::tools::wasm::{WasmToolLoader, load_dev_tools};
             let wasm_tool_runtime = wasm_tool_runtime.clone();
             let secrets_store = self.secrets_store.clone();
             let tools = Arc::clone(tools);
@@ -634,6 +639,8 @@ impl AppBuilder {
                 dev_loaded_tool_names
             }
         };
+        #[cfg(not(feature = "wasm-sandbox"))]
+        let wasm_tools_future = async { Vec::<String>::new() };
 
         let mcp_servers_future = {
             let secrets_store = self.secrets_store.clone();

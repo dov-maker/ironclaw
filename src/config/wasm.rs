@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+#[cfg(feature = "wasm-sandbox")]
 use std::time::Duration;
 
 use crate::bootstrap::ironclaw_base_dir;
@@ -85,6 +86,7 @@ impl WasmConfig {
     }
 
     /// Convert to WasmRuntimeConfig.
+    #[cfg(feature = "wasm-sandbox")]
     pub fn to_runtime_config(&self) -> crate::tools::wasm::WasmRuntimeConfig {
         use crate::tools::wasm::{FuelConfig, ResourceLimits, WasmRuntimeConfig};
 

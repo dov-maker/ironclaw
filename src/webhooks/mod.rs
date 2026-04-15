@@ -3,6 +3,8 @@
 //! Exposes `/webhook/tools/{tool}` so external webhook providers can POST
 //! payloads that are normalized by the target tool into `system_event`s.
 
+pub mod signature;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -310,8 +312,7 @@ async fn validate_webhook_auth(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        if !crate::channels::wasm::signature::verify_discord_signature(key, sig, ts, body, now_secs)
-        {
+        if !crate::webhooks::signature::verify_discord_signature(key, sig, ts, body, now_secs) {
             return Err("Invalid signature".to_string());
         }
     }
@@ -336,9 +337,8 @@ async fn validate_webhook_auth(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
-            if !crate::channels::wasm::signature::verify_slack_signature(
-                secret, ts, body, sig, now_secs,
-            ) {
+            if !crate::webhooks::signature::verify_slack_signature(secret, ts, body, sig, now_secs)
+            {
                 return Err("Invalid timestamped HMAC signature".to_string());
             }
         } else {
@@ -349,9 +349,7 @@ async fn validate_webhook_auth(
             let prefix = cfg.hmac_prefix.as_deref().unwrap_or("sha256=");
             let sig = header_value(headers, sig_header)
                 .ok_or_else(|| "Missing HMAC signature header".to_string())?;
-            if !crate::channels::wasm::signature::verify_hmac_sha256_prefixed(
-                secret, body, sig, prefix,
-            ) {
+            if !crate::webhooks::signature::verify_hmac_sha256_prefixed(secret, body, sig, prefix) {
                 return Err("Invalid HMAC signature".to_string());
             }
         }
@@ -432,8 +430,8 @@ mod tests {
             ))
         }
 
-        fn webhook_capability(&self) -> Option<crate::tools::wasm::WebhookCapability> {
-            Some(crate::tools::wasm::WebhookCapability {
+        fn webhook_capability(&self) -> Option<ironclaw_common::capabilities::WebhookCapability> {
+            Some(ironclaw_common::capabilities::WebhookCapability {
                 secret_name: Some("test_webhook_secret".to_string()),
                 secret_header: Some("x-webhook-secret".to_string()),
                 ..Default::default()
@@ -466,8 +464,8 @@ mod tests {
             ))
         }
 
-        fn webhook_capability(&self) -> Option<crate::tools::wasm::WebhookCapability> {
-            Some(crate::tools::wasm::WebhookCapability {
+        fn webhook_capability(&self) -> Option<ironclaw_common::capabilities::WebhookCapability> {
+            Some(ironclaw_common::capabilities::WebhookCapability {
                 hmac_secret_name: Some("hmac_secret".to_string()),
                 hmac_signature_header: Some("x-hub-signature-256".to_string()),
                 hmac_prefix: Some("sha256=".to_string()),
@@ -501,8 +499,8 @@ mod tests {
             ))
         }
 
-        fn webhook_capability(&self) -> Option<crate::tools::wasm::WebhookCapability> {
-            Some(crate::tools::wasm::WebhookCapability::default())
+        fn webhook_capability(&self) -> Option<ironclaw_common::capabilities::WebhookCapability> {
+            Some(ironclaw_common::capabilities::WebhookCapability::default())
         }
     }
 
