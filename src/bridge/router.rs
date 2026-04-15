@@ -2853,6 +2853,10 @@ async fn await_thread_outcome(
     if let Ok(Some(ref text)) = result
         && let Some(ref db) = state.db
     {
+        // Write tool_calls row BEFORE assistant response so the v1 history
+        // API sees the correct user → tool_calls → assistant triple.
+        persist_v2_tool_calls(&state.store, db, thread_id, message).await;
+
         write_v1_response(db, text).await;
     }
 
@@ -3009,6 +3013,106 @@ pub(crate) async fn handle_mission_notification(
                 }
             }
         }
+    }
+}
+
+/// Persist v2 engine tool call metadata to the v1 conversation DB.
+///
+/// Loads the completed thread from the v2 store, extracts ActionResult
+/// messages (which carry the actual tool output), and writes a
+/// `role="tool_calls"` message so the chat history API can reconstruct
+/// tool call info (name, result preview, errors) for the web UI.
+async fn persist_v2_tool_calls(
+    store: &std::sync::Arc<dyn Store>,
+    db: &std::sync::Arc<dyn Database>,
+    thread_id: ironclaw_engine::ThreadId,
+    message: &IncomingMessage,
+) {
+    // Load the thread -- it's still in the store after join_thread
+    // (join only removes from the runtime running map, not the store).
+    let thread = match store.load_thread(thread_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            debug!(thread_id = %thread_id, "thread not found in store for tool_calls persist");
+            return;
+        }
+        Err(e) => {
+            debug!(thread_id = %thread_id, "failed to load thread for tool_calls persist: {e}");
+            return;
+        }
+    };
+
+    // Extract ActionResult messages from the thread's internal transcript.
+    // `internal_messages` has the full execution chain including action
+    // results with actual tool output. `messages` only has user/assistant.
+    let mut calls = Vec::new();
+    for msg in &thread.internal_messages {
+        if msg.role != ironclaw_engine::MessageRole::ActionResult {
+            continue;
+        }
+        let action_name = msg.action_name.as_deref().unwrap_or("unknown");
+        let preview = if msg.content.len() > 500 {
+            // safety: truncate on a char boundary
+            let end = msg
+                .content
+                .char_indices()
+                .take_while(|(i, _)| *i < 500)
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            format!("{}...", &msg.content[..end])
+        } else {
+            msg.content.clone()
+        };
+        let mut obj = serde_json::json!({
+            "name": action_name,
+            "result_preview": preview,
+        });
+        if let Some(ref call_id) = msg.action_call_id {
+            obj["tool_call_id"] = serde_json::Value::String(call_id.clone());
+        }
+        calls.push(obj);
+    }
+
+    if calls.is_empty() {
+        return;
+    }
+
+    let wrapper = serde_json::json!({ "calls": calls });
+    let content = match serde_json::to_string(&wrapper) {
+        Ok(c) => c,
+        Err(e) => {
+            debug!("failed to serialize v2 tool_calls: {e}");
+            return;
+        }
+    };
+
+    // Resolve the v1 conversation ID
+    let v1_conv_id = if let Some(tid) = message.conversation_scope()
+        && let Ok(uuid) = uuid::Uuid::parse_str(tid)
+    {
+        Some(uuid)
+    } else {
+        match db
+            .get_or_create_assistant_conversation(&message.user_id, &message.channel)
+            .await
+        {
+            Ok(cid) => Some(cid),
+            Err(e) => {
+                debug!(
+                    thread_id = %thread_id,
+                    "failed to resolve v1 conversation for tool_calls persist: {e}"
+                );
+                return;
+            }
+        }
+    };
+    if let Some(cid) = v1_conv_id
+        && let Err(e) = db
+            .add_conversation_message(cid, "tool_calls", &content)
+            .await
+    {
+        debug!("failed to persist v2 tool_calls to v1 DB: {e}");
     }
 }
 
