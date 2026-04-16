@@ -926,6 +926,8 @@ impl Agent {
         {
             tracing::warn!("Failed to persist user message: {}", e);
         }
+
+        crate::db::set_title_if_missing(store.as_ref(), thread_id, user_input).await;
     }
 
     /// Persist the assistant response to the DB after the agentic loop completes.

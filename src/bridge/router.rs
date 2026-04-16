@@ -2615,6 +2615,7 @@ async fn handle_with_engine_inner(
         };
         if let Some(cid) = v1_conv_id {
             let _ = db.add_conversation_message(cid, "user", content).await;
+            crate::db::set_title_if_missing(db.as_ref(), cid, content).await;
         }
     }
 
