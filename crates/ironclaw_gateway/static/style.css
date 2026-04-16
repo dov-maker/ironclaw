@@ -3605,6 +3605,10 @@ body {
   min-width: 0;
 }
 
+.ext-pairing:empty {
+  display: none;
+}
+
 .ext-onboarding {
   margin-top: 8px;
   border-top: 1px solid var(--border);
