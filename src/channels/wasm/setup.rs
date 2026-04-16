@@ -265,6 +265,13 @@ async fn register_channel(
             &mut config_updates,
         )
         .await;
+        inject_channel_settings_into_config(
+            &channel_name,
+            &config.owner_id,
+            settings_store,
+            &mut config_updates,
+        )
+        .await;
 
         if !config_updates.is_empty() {
             channel_arc.update_config(config_updates).await;
@@ -538,32 +545,80 @@ async fn inject_channel_secrets_into_config(
     };
 
     for &(config_key, secret_name) in secret_config_mappings {
-        match secrets.get_decrypted(owner_id, secret_name).await {
-            Ok(decrypted) => {
-                config_updates.insert(
-                    config_key.to_string(),
-                    serde_json::Value::String(decrypted.expose().to_string()),
-                );
-                tracing::debug!(
-                    channel = %channel_name,
-                    config_key = %config_key,
-                    "Injected secret into channel config"
-                );
+        let decrypted = match secrets.get_decrypted(owner_id, secret_name).await {
+            Ok(decrypted) => Some((decrypted, false)),
+            Err(_) if owner_id != "default" => secrets
+                .get_decrypted("default", secret_name)
+                .await
+                .ok()
+                .map(|decrypted| (decrypted, true)),
+            Err(_) => None,
+        };
+
+        if let Some((decrypted, used_default_fallback)) = decrypted {
+            config_updates.insert(
+                config_key.to_string(),
+                serde_json::Value::String(decrypted.expose().to_string()),
+            );
+            tracing::debug!(
+                channel = %channel_name,
+                config_key = %config_key,
+                used_default_fallback,
+                "Injected secret into channel config"
+            );
+            continue;
+        }
+
+        // Also try environment variable fallback.
+        let env_name = secret_name.to_uppercase();
+        if let Ok(val) = std::env::var(&env_name)
+            && !val.is_empty()
+        {
+            config_updates.insert(config_key.to_string(), serde_json::Value::String(val));
+            tracing::debug!(
+                channel = %channel_name,
+                config_key = %config_key,
+                "Injected secret from env into channel config"
+            );
+        }
+    }
+}
+
+/// Inject channel-specific settings into config for channels that persist
+/// runtime-discovered values (for example a custom API base URL after login).
+async fn inject_channel_settings_into_config(
+    channel_name: &str,
+    owner_id: &str,
+    settings_store: Option<&Arc<dyn crate::db::SettingsStore>>,
+    config_updates: &mut std::collections::HashMap<String, serde_json::Value>,
+) {
+    let Some(store) = settings_store else {
+        return;
+    };
+
+    let setting_mappings: &[(&str, &str)] = match channel_name {
+        "wechat" => &[("base_url", "extensions.wechat.base_url")],
+        _ => return,
+    };
+
+    for &(config_key, setting_path) in setting_mappings {
+        if let Ok(Some(serde_json::Value::String(value))) =
+            store.get_setting(owner_id, setting_path).await
+        {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            Err(_) => {
-                // Also try environment variable fallback.
-                let env_name = secret_name.to_uppercase();
-                if let Ok(val) = std::env::var(&env_name)
-                    && !val.is_empty()
-                {
-                    config_updates.insert(config_key.to_string(), serde_json::Value::String(val));
-                    tracing::debug!(
-                        channel = %channel_name,
-                        config_key = %config_key,
-                        "Injected secret from env into channel config"
-                    );
-                }
-            }
+            config_updates.insert(
+                config_key.to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+            tracing::debug!(
+                channel = %channel_name,
+                config_key = %config_key,
+                setting_path = %setting_path,
+                "Injected setting into channel config"
+            );
         }
     }
 }
@@ -581,11 +636,11 @@ mod tests {
         WasmChannelRouter, WasmChannelRuntime, WasmChannelRuntimeConfig,
     };
     use crate::config::Config;
+    use crate::db::{Database, SettingsStore};
     use crate::pairing::PairingStore;
-    use crate::secrets::{CreateSecretParams, InMemorySecretsStore, SecretsCrypto, SecretsStore};
-    use crate::testing::credentials::TEST_CRYPTO_KEY;
+    use crate::secrets::{CreateSecretParams, SecretsStore};
+    use crate::testing::credentials::test_secrets_store;
     use crate::tools::wasm::ResourceLimits;
-    use secrecy::SecretString;
 
     /// Build the same reserved-name list that `setup_wasm_channels` uses.
     fn reserved_names() -> Vec<&'static str> {
@@ -665,8 +720,6 @@ mod tests {
 
     #[test]
     fn reserved_names_reject_case_insensitive() {
-        // The setup logic lowercases the WASM channel name before checking.
-        // Verify that "Web" or "GATEWAY" would be caught.
         let reserved = reserved_names();
         let test_cases = ["Web", "GATEWAY", "CLI", "Repl", "__BOOTSTRAP__"];
         for name in test_cases {
@@ -847,53 +900,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inject_channel_secrets_uses_owner_scope() {
-        let crypto =
-            Arc::new(SecretsCrypto::new(SecretString::from(TEST_CRYPTO_KEY.to_string())).unwrap());
-        let secrets: Arc<dyn SecretsStore + Send + Sync> =
-            Arc::new(InMemorySecretsStore::new(crypto));
-        secrets
-            .create(
-                "owner-123",
-                CreateSecretParams {
-                    name: "feishu_app_id".to_string(),
-                    value: SecretString::from("owner-app-id".to_string()),
-                    provider: None,
-                    expires_at: None,
-                },
-            )
+    async fn test_inject_channel_settings_uses_owner_scope() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| format!("tempdir failed: {e}"))?;
+        let db_path = dir.path().join("wechat-settings.db");
+        let db = Arc::new(
+            crate::db::libsql::LibSqlBackend::new_local(&db_path)
+                .await
+                .map_err(|e| format!("create local libsql backend failed: {e}"))?,
+        );
+        db.run_migrations()
             .await
-            .unwrap();
-        secrets
-            .create(
-                "owner-123",
-                CreateSecretParams {
-                    name: "feishu_app_secret".to_string(),
-                    value: SecretString::from("owner-app-secret".to_string()),
-                    provider: None,
-                    expires_at: None,
-                },
-            )
-            .await
-            .unwrap();
+            .map_err(|e| format!("run libsql migrations failed: {e}"))?;
+
+        db.set_setting(
+            "default",
+            "extensions.wechat.base_url",
+            &serde_json::json!("https://default.example"),
+        )
+        .await
+        .map_err(|e| format!("persist default setting failed: {e}"))?;
+        db.set_setting(
+            "owner-123",
+            "extensions.wechat.base_url",
+            &serde_json::json!("https://owner.example"),
+        )
+        .await
+        .map_err(|e| format!("persist owner setting failed: {e}"))?;
+
+        let settings_store: Arc<dyn crate::db::SettingsStore> = db;
+        let mut config_updates = std::collections::HashMap::new();
+        super::inject_channel_settings_into_config(
+            "wechat",
+            "owner-123",
+            Some(&settings_store),
+            &mut config_updates,
+        )
+        .await;
+
+        assert_eq!(
+            config_updates.get("base_url"),
+            Some(&serde_json::json!("https://owner.example"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inject_channel_secrets_uses_owner_scope_for_feishu() -> Result<(), String> {
+        let secrets = test_secrets_store();
         secrets
             .create(
                 "default",
-                CreateSecretParams {
-                    name: "feishu_app_id".to_string(),
-                    value: SecretString::from("default-app-id".to_string()),
-                    provider: None,
-                    expires_at: None,
-                },
+                CreateSecretParams::new("feishu_app_id", "default-app-id"),
             )
             .await
-            .unwrap();
+            .map_err(|e| format!("persist default feishu_app_id failed: {e}"))?;
+        secrets
+            .create(
+                "owner-123",
+                CreateSecretParams::new("feishu_app_id", "owner-app-id"),
+            )
+            .await
+            .map_err(|e| format!("persist owner feishu_app_id failed: {e}"))?;
+        secrets
+            .create(
+                "owner-123",
+                CreateSecretParams::new("feishu_app_secret", "owner-app-secret"),
+            )
+            .await
+            .map_err(|e| format!("persist owner feishu_app_secret failed: {e}"))?;
 
+        let secrets_store: Arc<dyn SecretsStore + Send + Sync> = Arc::new(secrets);
         let mut config_updates = HashMap::new();
         super::inject_channel_secrets_into_config(
             "feishu",
             "owner-123",
-            &Some(Arc::clone(&secrets)),
+            &Some(secrets_store),
             &mut config_updates,
         )
         .await;
@@ -906,5 +987,35 @@ mod tests {
             config_updates.get("app_secret"),
             Some(&serde_json::json!("owner-app-secret"))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inject_channel_secrets_falls_back_to_default_scope() -> Result<(), String> {
+        let secrets = test_secrets_store();
+        secrets
+            .create(
+                "default",
+                CreateSecretParams::new("feishu_app_id", "default-app-id"),
+            )
+            .await
+            .map_err(|e| format!("persist default feishu_app_id failed: {e}"))?;
+
+        let secrets_store: Arc<dyn SecretsStore + Send + Sync> = Arc::new(secrets);
+        let mut config_updates = std::collections::HashMap::new();
+        super::inject_channel_secrets_into_config(
+            "feishu",
+            "owner-123",
+            &Some(secrets_store),
+            &mut config_updates,
+        )
+        .await;
+
+        assert_eq!(
+            config_updates.get("app_id"),
+            Some(&serde_json::json!("default-app-id")),
+            "legacy default-scope Feishu secrets should still be injected"
+        );
+        Ok(())
     }
 }

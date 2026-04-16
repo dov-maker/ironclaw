@@ -28,7 +28,7 @@ pub(crate) fn derive_activation_status(
     has_owner_binding: bool,
 ) -> Option<ExtensionActivationStatus> {
     if ext.kind == crate::extensions::ExtensionKind::WasmChannel {
-        classify_wasm_channel_activation(ext, has_paired, has_owner_binding)
+        classify_wasm_channel_activation(ext, has_paired, has_owner_binding, ext.requires_binding)
     } else if ext.kind == crate::extensions::ExtensionKind::ChannelRelay {
         Some(if ext.active {
             ExtensionActivationStatus::Active
@@ -182,6 +182,7 @@ mod tests {
             tools: Vec::new(),
             needs_setup: false,
             has_auth: false,
+            requires_binding: true,
             installed: true,
             activation_error: None,
             version: None,
