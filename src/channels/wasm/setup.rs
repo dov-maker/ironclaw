@@ -213,7 +213,10 @@ async fn register_channel(
     let endpoints = vec![RegisteredEndpoint {
         channel_name: channel_name.clone(),
         path: webhook_path,
-        methods: vec!["POST".to_string()],
+        // Callback-style channels like WeCom need GET for URL verification and
+        // POST for normal delivery, so the registered metadata should reflect
+        // the actual catch-all router behavior.
+        methods: vec!["GET".to_string(), "POST".to_string()],
         require_secret: host_webhook_secret.is_some(),
     }];
 
@@ -529,6 +532,16 @@ async fn inject_channel_secrets_into_config(
             ("app_id", "feishu_app_id"),
             ("app_secret", "feishu_app_secret"),
             ("verification_token", "feishu_verification_token"),
+        ],
+        "wecom" => &[
+            ("corp_id", "wecom_corp_id"),
+            ("corp_secret", "wecom_corp_secret"),
+            ("agent_id", "wecom_agent_id"),
+            ("callback_token", "wecom_callback_token"),
+            (
+                "callback_encoding_aes_key",
+                "wecom_callback_encoding_aes_key",
+            ),
         ],
         _ => return,
     };
