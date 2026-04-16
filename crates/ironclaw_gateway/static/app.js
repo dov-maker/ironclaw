@@ -2069,13 +2069,25 @@ function normalizeHistoryToolCall(toolCall) {
 function createToolActivitySummary(toolCount, totalDurationMs, includeDuration) {
   const toolWord = toolCount === 1 ? 'tool' : 'tools';
   const summary = document.createElement('div');
+  const chevron = document.createElement('span');
+  const text = document.createElement('span');
   summary.className = 'activity-summary';
-  summary.innerHTML = '<span class="activity-summary-chevron">&#9656;</span>'
-    + '<span class="activity-summary-text">Used ' + toolCount + ' ' + toolWord + '</span>';
+
+  chevron.className = 'activity-summary-chevron';
+  chevron.innerHTML = '&#9656;';
+  summary.appendChild(chevron);
+
+  text.className = 'activity-summary-text';
+  text.textContent = 'Used ' + toolCount + ' ' + toolWord;
+  summary.appendChild(text);
+
   if (includeDuration) {
     const durationStr = formatToolActivityDurationMs(totalDurationMs);
     if (durationStr) {
-      summary.innerHTML += '<span class="activity-summary-duration">(' + durationStr + ')</span>';
+      const duration = document.createElement('span');
+      duration.className = 'activity-summary-duration';
+      duration.textContent = '(' + durationStr + ')';
+      summary.appendChild(duration);
     }
   }
   return summary;
@@ -2237,9 +2249,10 @@ function createToolActivityController(options) {
   }
 
   function findRendered(callId, name, predicate) {
-    if (callId && entriesByCallId.has(callId)) {
+    if (callId) {
       const rendered = entriesByCallId.get(callId);
-      if (!predicate || predicate(rendered)) return rendered;
+      if (rendered && (!predicate || predicate(rendered))) return rendered;
+      return null;
     }
 
     const byName = entriesByName.get(name) || [];
