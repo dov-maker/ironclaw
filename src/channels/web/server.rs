@@ -204,6 +204,7 @@ pub struct ActiveConfigSnapshot {
     pub llm_backend: String,
     pub llm_model: String,
     pub enabled_channels: Vec<String>,
+    pub default_timezone: String,
 }
 
 /// Per-user rate limiter that maintains a separate sliding window per user_id.
@@ -827,6 +828,7 @@ pub async fn start_server(
         )
         // Gateway control plane
         .route("/api/gateway/status", get(gateway_status_handler))
+        .route("/api/debug/prompt", get(debug_prompt_handler))
         // OpenAI-compatible API
         .route(
             "/v1/chat/completions",
@@ -860,6 +862,9 @@ pub async fn start_server(
         .route("/i18n/zh-CN.js", get(i18n_zh_handler))
         .route("/i18n/ko.js", get(i18n_ko_handler))
         .route("/i18n-app.js", get(i18n_app_handler))
+        .route("/init.js", get(init_js_handler))
+        .route("/debug-panel.js", get(debug_panel_js_handler))
+        .route("/debug-panel.css", get(debug_panel_css_handler))
         // Admin panel SPA (auth handled client-side + API layer)
         .route("/admin", get(admin_html_handler))
         .route("/admin/", get(admin_html_handler))
@@ -1502,6 +1507,36 @@ async fn i18n_app_handler() -> impl IntoResponse {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         assets::I18N_APP_JS,
+    )
+}
+
+async fn init_js_handler() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        assets::INIT_JS,
+    )
+}
+
+async fn debug_panel_js_handler() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        assets::DEBUG_PANEL_JS,
+    )
+}
+
+async fn debug_panel_css_handler() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        assets::DEBUG_PANEL_CSS,
     )
 }
 
@@ -2673,6 +2708,7 @@ fn is_local_origin(origin: &str) -> bool {
 async fn chat_ws_handler(
     AuthenticatedUser(user): AuthenticatedUser,
     headers: axum::http::HeaderMap,
+    Query(params): Query<super::handlers::chat::ChatEventsQuery>,
     ws: WebSocketUpgrade,
     State(state): State<Arc<GatewayState>>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
@@ -2696,8 +2732,9 @@ async fn chat_ws_handler(
             "WebSocket origin not allowed".to_string(),
         ));
     }
+    let debug = params.debug && user.role == "admin";
     Ok(ws.on_upgrade(move |socket| {
-        crate::channels::web::ws::handle_ws_connection(socket, state, user)
+        crate::channels::web::ws::handle_ws_connection(socket, state, user, debug)
     }))
 }
 
@@ -3918,6 +3955,106 @@ struct GatewayStatusResponse {
     llm_backend: String,
     llm_model: String,
     enabled_channels: Vec<String>,
+}
+
+// --- Debug prompt handler ---
+
+#[derive(serde::Serialize)]
+struct DebugPromptResponse {
+    components: Vec<DebugPromptComponent>,
+    total_estimated_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_prompt: Option<String>,
+    model: String,
+    context_limit: usize,
+    note: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct DebugPromptComponent {
+    source: String,
+    label: String,
+    content: String,
+    estimated_tokens: usize,
+}
+
+fn estimate_tokens(text: &str) -> usize {
+    let words = text.split_whitespace().count();
+    let chars = text.len();
+    // CJK and other non-space-separated languages produce very few whitespace
+    // splits, so fall back to a character-based heuristic when the average
+    // "word" is suspiciously long (>10 bytes per split token).
+    if words == 0 {
+        return 4;
+    }
+    if chars / words > 10 {
+        // Character-based: ~1.5 chars per token for CJK text
+        (chars as f64 / 1.5) as usize + 4
+    } else {
+        ((words as f64) * 1.3) as usize + 4
+    }
+}
+
+async fn debug_prompt_handler(
+    State(state): State<Arc<GatewayState>>,
+    AdminUser(user): AdminUser,
+) -> Result<Json<DebugPromptResponse>, (StatusCode, String)> {
+    tracing::debug!(
+        user_id = %user.user_id,
+        "debug prompt endpoint accessed"
+    );
+    let workspace = super::handlers::memory::resolve_workspace(&state, &user).await?;
+
+    let files: &[(&str, &str)] = &[
+        ("AGENTS.md", "Agent Instructions"),
+        ("SOUL.md", "Core Values"),
+        ("USER.md", "User Context"),
+        ("IDENTITY.md", "Identity"),
+        ("TOOLS.md", "Tool Notes"),
+        ("MEMORY.md", "Long-Term Memory"),
+    ];
+
+    let mut components = Vec::new();
+    for &(path, label) in files {
+        if let Ok(doc) = workspace.read(path).await
+            && !doc.content.is_empty()
+        {
+            let est = estimate_tokens(&doc.content);
+            components.push(DebugPromptComponent {
+                source: path.to_string(),
+                label: label.to_string(),
+                content: doc.content,
+                estimated_tokens: est,
+            });
+        }
+    }
+
+    // Assemble full system prompt if workspace supports it, using the configured
+    // default timezone rather than a fixed UTC value so this reconstruction more
+    // closely matches runtime prompt generation.
+    // Empty string (the Default) and unrecognised strings both fall back to UTC.
+    let prompt_tz = state
+        .active_config
+        .default_timezone
+        .parse::<chrono_tz::Tz>()
+        .unwrap_or(chrono_tz::UTC);
+    let system_prompt = match workspace
+        .system_prompt_for_context_tz(false, prompt_tz)
+        .await
+    {
+        Ok(prompt) if !prompt.is_empty() => Some(prompt),
+        _ => None,
+    };
+
+    let total: usize = components.iter().map(|c| c.estimated_tokens).sum();
+    Ok(Json(DebugPromptResponse {
+        components,
+        total_estimated_tokens: total,
+        system_prompt,
+        model: state.active_config.llm_model.clone(),
+        context_limit: crate::agent::context_monitor::DEFAULT_CONTEXT_LIMIT,
+        note: "reconstructed, may differ from last turn",
+    }))
 }
 
 #[cfg(test)]
@@ -6734,5 +6871,52 @@ mod tests {
     fn test_is_local_origin_rejects_garbage() {
         assert!(!is_local_origin("not-a-url"));
         assert!(!is_local_origin(""));
+    }
+
+    // --- estimate_tokens tests ---
+
+    #[test]
+    fn test_estimate_tokens_empty_string() {
+        // Empty string has no words → returns the minimum overhead of 4.
+        assert_eq!(estimate_tokens(""), 4);
+    }
+
+    #[test]
+    fn test_estimate_tokens_ascii_english() {
+        // Simple English text: word-based heuristic (words * 1.3 + 4).
+        let text = "hello world foo bar";
+        let words = 4_usize;
+        let expected = ((words as f64) * 1.3) as usize + 4;
+        assert_eq!(estimate_tokens(text), expected);
+    }
+
+    #[test]
+    fn test_estimate_tokens_cjk() {
+        // CJK text has very long average "word" (each char is multi-byte),
+        // so the character-based path should be taken.
+        let text = "你好世界测试文字内容估算";
+        let chars = text.len();
+        let expected = (chars as f64 / 1.5) as usize + 4;
+        assert_eq!(estimate_tokens(text), expected);
+    }
+
+    #[test]
+    fn test_estimate_tokens_mixed_cjk_latin() {
+        // Mixed text: average byte-per-word > 10 → character-based path.
+        let text = "hello 你好 world 世界";
+        let words = text.split_whitespace().count();
+        let chars = text.len();
+        let result = estimate_tokens(text);
+        if chars / words > 10 {
+            assert_eq!(result, (chars as f64 / 1.5) as usize + 4);
+        } else {
+            assert_eq!(result, ((words as f64) * 1.3) as usize + 4);
+        }
+    }
+
+    #[test]
+    fn test_estimate_tokens_whitespace_only() {
+        // Only whitespace splits into zero words → returns 4.
+        assert_eq!(estimate_tokens("   \t\n  "), 4);
     }
 }

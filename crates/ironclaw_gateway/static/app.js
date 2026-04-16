@@ -722,12 +722,20 @@ function connectSSE(lastEventIdOverride) {
   let chatSseUrl = (token && !oidcProxyAuth)
     ? '/api/chat/events?token=' + encodeURIComponent(token)
     : '/api/chat/events';
+  if (window.isDebugMode) {
+    chatSseUrl += (chatSseUrl.includes('?') ? '&' : '?') + 'debug=true';
+  }
   const lastEventId = lastEventIdOverride || _lastSseEventId;
   if (lastEventId) {
     chatSseUrl += (chatSseUrl.includes('?') ? '&' : '?')
       + 'last_event_id=' + encodeURIComponent(lastEventId);
   }
   eventSource = new EventSource(chatSseUrl);
+
+  // Notify debug panel (if loaded) so it can attach listeners
+  if (typeof window.onDebugSSEConnect === 'function') {
+    window.onDebugSSEConnect(eventSource);
+  }
 
   const addTrackedEventListener = (eventType, handler) => {
     eventSource.addEventListener(eventType, (event) => {

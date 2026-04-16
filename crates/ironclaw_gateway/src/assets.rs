@@ -39,6 +39,17 @@ pub const I18N_KO_JS: &str = include_str!("../static/i18n/ko.js");
 /// i18n integration with the app.
 pub const I18N_APP_JS: &str = include_str!("../static/i18n-app.js");
 
+// ==================== Debug Panel ====================
+
+/// Debug panel JavaScript.
+pub const DEBUG_PANEL_JS: &str = include_str!("../static/debug-panel.js");
+
+/// Debug panel stylesheet.
+pub const DEBUG_PANEL_CSS: &str = include_str!("../static/debug-panel.css");
+
+/// Gateway initialization script.
+pub const INIT_JS: &str = include_str!("../static/init.js");
+
 // ==================== Admin Panel ====================
 
 /// Shared theme tokens (CSS custom properties).

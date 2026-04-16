@@ -11,7 +11,7 @@ use crate::channels::web::server::GatewayState;
 use crate::channels::web::types::*;
 use axum::{
     Json,
-    extract::{Query, State, WebSocketUpgrade},
+    extract::{Query, State},
     http::{HeaderMap, HeaderName, StatusCode},
     response::IntoResponse,
 };
@@ -33,15 +33,30 @@ pub async fn clear_auth_mode(state: &GatewayState, user_id: &str) {
 
 // ── SSE / WebSocket handlers ───────────────────────────────────────────
 
+#[derive(Debug, Deserialize, Default)]
+pub struct ChatEventsQuery {
+    #[serde(default)]
+    pub debug: bool,
+    pub last_event_id: Option<String>,
+}
+
 pub async fn chat_events_handler(
     Query(params): Query<ChatEventsQuery>,
     headers: HeaderMap,
     State(state): State<Arc<GatewayState>>,
     AuthenticatedUser(user): AuthenticatedUser,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    // Verbose/debug mode requires admin role — non-admin users silently
+    // get the normal (non-verbose) event stream to match the auth gating
+    // on /api/debug/prompt.
+    let verbose = params.debug && user.role == "admin";
     let sse = state
         .sse
-        .subscribe(Some(user.user_id), extract_last_event_id(&params, &headers))
+        .subscribe(
+            Some(user.user_id),
+            verbose,
+            extract_last_event_id(&params, &headers),
+        )
         .ok_or((
             StatusCode::SERVICE_UNAVAILABLE,
             "Too many connections".to_string(),
@@ -50,11 +65,6 @@ pub async fn chat_events_handler(
         [("X-Accel-Buffering", "no"), ("Cache-Control", "no-cache")],
         sse,
     ))
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct ChatEventsQuery {
-    pub last_event_id: Option<String>,
 }
 
 pub(crate) fn extract_last_event_id(
@@ -67,41 +77,6 @@ pub(crate) fn extract_last_event_id(
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned)
     })
-}
-
-pub async fn chat_ws_handler(
-    headers: axum::http::HeaderMap,
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<GatewayState>>,
-    AuthenticatedUser(identity): AuthenticatedUser,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    // Validate Origin header to prevent cross-site WebSocket hijacking.
-    let origin = headers
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            (
-                StatusCode::FORBIDDEN,
-                "WebSocket Origin header required".to_string(),
-            )
-        })?;
-
-    let host = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-        .and_then(|rest| rest.split(':').next()?.split('/').next())
-        .unwrap_or("");
-
-    let is_local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    if !is_local {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "WebSocket origin not allowed".to_string(),
-        ));
-    }
-    Ok(ws.on_upgrade(move |socket| {
-        crate::channels::web::ws::handle_ws_connection(socket, state, identity)
-    }))
 }
 
 pub async fn chat_threads_handler(
