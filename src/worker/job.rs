@@ -2703,18 +2703,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn autonomous_message_tool_ignores_stale_gateway_context_when_routine_metadata_targets_telegram()
-     {
-        let (worker, message_tool, gateway_captures, telegram_captures) =
+    async fn autonomous_message_tool_routes_via_job_metadata_when_routine_targets_telegram() {
+        let (worker, _message_tool, gateway_captures, telegram_captures) =
             make_worker_with_message_tool().await;
 
-        message_tool
-            .set_context(
-                Some("gateway".to_string()),
-                Some("stale-gateway-target".to_string()),
-            )
-            .await;
-
+        // No stale global context to set — MessageTool reads routing info
+        // exclusively from JobContext.metadata, which the update below provides.
         worker
             .context_manager()
             .update_context(worker.job_id, |ctx| {

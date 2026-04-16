@@ -9,7 +9,8 @@
 
 use std::sync::Arc;
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
+use std::panic::AssertUnwindSafe;
 use uuid::Uuid;
 
 use crate::agent::context_monitor::ContextMonitor;
@@ -1064,14 +1065,51 @@ impl Agent {
         // activity panel is populated before the first user message.
         self.hydrate_tui_sidebar().await;
 
+        // Wrap self in Arc so spawned message-handling tasks can share the agent.
+        // All methods on Agent take &self, so they work unchanged through Arc<Agent>.
+        let agent = Arc::new(self);
+
+        // Semaphore bounds the number of concurrent message-handling tasks.
+        // Acquired inside each spawned task (not in the main loop) so the
+        // message stream is never starved when global capacity is exhausted.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(
+            agent.config.max_parallel_threads,
+        ));
+
+        // Shutdown signal: a spawned task (e.g. /quit handler) can request shutdown
+        // by sending to this watch channel. The main loop checks it in select!.
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+        // Track spawned message-handling tasks so we can drain them on shutdown.
+        let mut inflight_tasks = tokio::task::JoinSet::new();
+
         // Main message loop
-        tracing::debug!("Agent {} ready and listening", self.config.name);
+        tracing::debug!("Agent {} ready and listening", agent.config.name);
 
         loop {
+            // Reap completed tasks to prevent unbounded JoinSet growth.
+            while let Some(result) = inflight_tasks.try_join_next() {
+                if let Err(e) = result {
+                    if e.is_panic() {
+                        tracing::error!("Message handler task panicked: {e}");
+                    } else {
+                        tracing::debug!("Message handler task cancelled: {e}");
+                    }
+                }
+            }
+
+            // Phase 1: Wait for the next message (or shutdown signal).
             let message = tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => {
                     tracing::debug!("Ctrl+C received, shutting down...");
+                    break;
+                }
+                Ok(()) = shutdown_rx.changed() => {
+                    // The watch starts at `false`; shutdown sends `true`.
+                    // We break on the first notification.
+                    shutdown_rx.borrow_and_update();
+                    tracing::debug!("Shutdown requested by handler task");
                     break;
                 }
                 msg = message_stream.next() => {
@@ -1085,139 +1123,293 @@ impl Agent {
                 }
             };
 
-            // Apply transcription middleware to audio attachments
+            // Apply middleware in the main loop so that the semaphore permit
+            // (acquired below) is only held for handle_message, not for
+            // potentially slow transcription/document-extraction I/O.
             let mut message = message;
-            if let Some(ref transcription) = self.deps.transcription {
+            if let Some(ref transcription) = agent.deps.transcription {
                 transcription.process(&mut message).await;
             }
-
-            // Apply document extraction middleware to document attachments
-            if let Some(ref doc_extraction) = self.deps.document_extraction {
+            if let Some(ref doc_extraction) = agent.deps.document_extraction {
                 doc_extraction.process(&mut message).await;
             }
+            agent.store_extracted_documents(&message).await;
 
-            // Store successfully extracted document text in workspace for indexing
-            self.store_extracted_documents(&message).await;
+            // Phase 2: Acquire per-user + global semaphore permits (backpressure).
+            //
+            // Per-user permit is non-blocking (try_acquire) to avoid head-of-line
+            // blocking: if user A is at capacity, the main loop must keep pulling
+            // messages for user B. When the per-user limit is hit, we respond with
+            // a rate-limit notice and move on.
+            let user_rate = agent
+                .deps
+                .tenant_rates
+                .get_or_create(&message.user_id)
+                .await;
+            let user_permit = match user_rate.msg_semaphore.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    tracing::debug!(
+                        channel = %message.channel,
+                        user_id = %message.user_id,
+                        "Per-user message concurrency limit reached; rejecting message"
+                    );
+                    let _ = agent
+                        .respond_then_done(
+                            &message,
+                            OutgoingResponse::text(
+                                "You have too many requests in progress. \
+                                 Please wait for one to finish before sending another."
+                                    .to_string(),
+                            ),
+                        )
+                        .await;
+                    continue;
+                }
+            };
 
-            match self.handle_message(&message).await {
-                Ok(HandleOutcome::Respond(response)) => {
-                    // Hook: BeforeOutbound — allow hooks to modify or suppress outbound
-                    let event = crate::hooks::HookEvent::Outbound {
-                        user_id: message.user_id.clone(),
-                        channel: message.channel.clone(),
-                        content: response.clone(),
-                        thread_id: message.thread_id.clone(),
-                    };
-                    match self.hooks().run(&event).await {
-                        Err(err) => {
-                            tracing::warn!("BeforeOutbound hook blocked response: {}", err);
-                            // Still send Done so the client knows the turn is complete
-                            // even though the response was suppressed by the hook.
-                            self.send_done(&message).await;
-                        }
-                        Ok(crate::hooks::HookOutcome::Continue {
-                            modified: Some(new_content),
-                        }) => {
-                            if let Err(e) = self
-                                .respond_then_done(&message, OutgoingResponse::text(new_content))
-                                .await
-                            {
-                                tracing::error!(
-                                    channel = %message.channel,
-                                    error = %e,
-                                    "Failed to send response to channel"
-                                );
+            // Spawn the message-handling task immediately. The global permit
+            // is acquired inside the task so the main loop never blocks other
+            // users when system capacity is exhausted.
+            let agent = Arc::clone(&agent);
+            let shutdown_tx = shutdown_tx.clone();
+            let semaphore = semaphore.clone();
+            let mut task_shutdown_rx = shutdown_rx.clone();
+
+            // Clone recovery data before moving `message` into the task.
+            let recovery_user_id = message.user_id.clone();
+            let recovery_channel = message.channel.clone();
+            let recovery_scope = message.conversation_scope().map(String::from);
+
+            inflight_tasks.spawn(async move {
+                // Per-user permit held for the duration; released on drop.
+                let _user_permit = user_permit;
+
+                // Acquire global permit inside the task so the main loop stays
+                // responsive for other users when global capacity is full.
+                let _global_permit = tokio::select! {
+                    biased;
+                    Ok(()) = task_shutdown_rx.changed() => {
+                        task_shutdown_rx.borrow_and_update();
+                        tracing::debug!(
+                            channel = %message.channel,
+                            user_id = %message.user_id,
+                            "Shutdown during global permit wait; dropping message"
+                        );
+                        return;
+                    }
+                    permit = semaphore.acquire_owned() => {
+                        match permit {
+                            Ok(p) => p,
+                            Err(_) => {
+                                tracing::debug!("Global semaphore closed; dropping task");
+                                return;
                             }
                         }
-                        _ => {
-                            if let Err(e) = self
-                                .respond_then_done(&message, OutgoingResponse::text(response))
+                    }
+                };
+
+                // Clone agent for panic recovery (the original moves into catch_unwind).
+                let agent_recovery = Arc::clone(&agent);
+
+                // Catch panics to prevent threads from being permanently wedged
+                // in Processing state. Without this, a panic in any dependency
+                // (hook, tool, LLM client) would leave Thread.state stuck forever.
+                let task_result = AssertUnwindSafe(async move {
+                    match agent.handle_message(&message).await {
+                        Ok(HandleOutcome::Respond(response)) => {
+                            // Hook: BeforeOutbound — allow hooks to modify or suppress outbound
+                            let event = crate::hooks::HookEvent::Outbound {
+                                user_id: message.user_id.clone(),
+                                channel: message.channel.clone(),
+                                content: response.clone(),
+                                thread_id: message.thread_id.clone(),
+                            };
+                            match agent.hooks().run(&event).await {
+                                Err(err) => {
+                                    tracing::warn!("BeforeOutbound hook blocked response: {}", err);
+                                    // Still send Done so the client knows the turn is complete
+                                    // even though the response was suppressed by the hook.
+                                    agent.send_done(&message).await;
+                                }
+                                Ok(crate::hooks::HookOutcome::Continue {
+                                    modified: Some(new_content),
+                                }) => {
+                                    if let Err(e) = agent
+                                        .respond_then_done(
+                                            &message,
+                                            OutgoingResponse::text(new_content),
+                                        )
+                                        .await
+                                    {
+                                        tracing::error!(
+                                            channel = %message.channel,
+                                            error = %e,
+                                            "Failed to send response to channel"
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    if let Err(e) = agent
+                                        .respond_then_done(
+                                            &message,
+                                            OutgoingResponse::text(response),
+                                        )
+                                        .await
+                                    {
+                                        tracing::error!(
+                                            channel = %message.channel,
+                                            error = %e,
+                                            "Failed to send response to channel"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(HandleOutcome::NoResponse) => {
+                            tracing::debug!(
+                                channel = %message.channel,
+                                user = %message.user_id,
+                                "Suppressed empty response (not sent to channel)"
+                            );
+                            agent.send_done(&message).await;
+                        }
+                        Ok(HandleOutcome::Pending) => {
+                            tracing::debug!(
+                                channel = %message.channel,
+                                user = %message.user_id,
+                                "Turn paused (Pending); suppressing Done"
+                            );
+                        }
+                        Ok(HandleOutcome::Shutdown) => {
+                            tracing::debug!("Shutdown command received, signaling main loop");
+                            let _ = shutdown_tx.send(true);
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::error!("Error handling message: {}", e);
+                            if let Err(send_err) = agent
+                                .respond_then_done(
+                                    &message,
+                                    OutgoingResponse::text(format!("Error: {}", e)),
+                                )
                                 .await
                             {
                                 tracing::error!(
                                     channel = %message.channel,
-                                    error = %e,
-                                    "Failed to send response to channel"
+                                    error = %send_err,
+                                    "Failed to send error response to channel"
                                 );
                             }
                         }
                     }
-                }
-                Ok(HandleOutcome::NoResponse) => {
-                    // Empty response (e.g. routine consumed the message, silent reply).
-                    // Send Done so the client knows the turn is complete.
-                    tracing::debug!(
-                        channel = %message.channel,
-                        user = %message.user_id,
-                        "Suppressed empty response (not sent to channel)"
-                    );
-                    self.send_done(&message).await;
-                }
-                Ok(HandleOutcome::Pending) => {
-                    // Turn paused awaiting user action (approval, auth, etc).
-                    // Do NOT emit Done — the thread is not in a terminal state.
-                    // The relevant ApprovalNeeded/AuthRequired status was already
-                    // sent by the inner handler before returning.
-                    tracing::debug!(
-                        channel = %message.channel,
-                        user = %message.user_id,
-                        "Turn paused (Pending); suppressing Done"
-                    );
-                }
-                Ok(HandleOutcome::Shutdown) => {
-                    // Shutdown signal received (/quit, /exit, /shutdown)
-                    tracing::debug!("Shutdown command received, exiting...");
-                    break;
-                }
-                Err(e) => {
-                    tracing::error!("Error handling message: {}", e);
-                    if let Err(send_err) = self
-                        .respond_then_done(
-                            &message,
-                            OutgoingResponse::text(format!("Error: {}", e)),
-                        )
-                        .await
+
+                    // Refresh engine v2 thread list in the TUI sidebar after each turn.
+                    if agent.config.engine_v2
+                        && let Ok(threads) =
+                            crate::bridge::list_engine_threads(None, &message.user_id).await
                     {
-                        tracing::error!(
-                            channel = %message.channel,
-                            error = %send_err,
-                            "Failed to send error response to channel"
+                        let summaries: Vec<crate::channels::EngineThreadSummary> = threads
+                            .into_iter()
+                            .map(|t| crate::channels::EngineThreadSummary {
+                                id: t.id,
+                                goal: t.goal,
+                                thread_type: t.thread_type,
+                                state: t.state,
+                                step_count: t.step_count,
+                                total_tokens: t.total_tokens,
+                                created_at: t.created_at,
+                                updated_at: t.updated_at,
+                            })
+                            .collect();
+                        let _ = agent
+                            .channels
+                            .send_status(
+                                &message.channel,
+                                StatusUpdate::EngineThreadList { threads: summaries },
+                                &message.metadata,
+                            )
+                            .await;
+                    }
+                })
+                .catch_unwind()
+                .await;
+
+                // Panic recovery: reset thread state so it isn't permanently
+                // wedged in Processing. resolve_thread is idempotent — if the
+                // panic happened before thread resolution, the returned thread
+                // will be in Idle state and the guard below is a no-op.
+                if let Err(panic_info) = task_result {
+                    tracing::error!(
+                        channel = %recovery_channel,
+                        user_id = %recovery_user_id,
+                        "Message handler panicked: {panic_info:?}"
+                    );
+                    let (session, thread_id) = agent_recovery
+                        .session_manager
+                        .resolve_thread(
+                            &recovery_user_id,
+                            &recovery_channel,
+                            recovery_scope.as_deref(),
+                        )
+                        .await;
+                    let mut sess = session.lock().await;
+                    if let Some(thread) = sess.threads.get_mut(&thread_id)
+                        && thread.state == ThreadState::Processing
+                    {
+                        thread.fail_turn("Internal error: message handler panicked");
+                        tracing::warn!(
+                            %thread_id,
+                            "Reset wedged thread after task panic"
                         );
                     }
                 }
-            }
-
-            // Refresh engine v2 thread list in the TUI sidebar after each turn.
-            if self.config.engine_v2
-                && let Ok(threads) =
-                    crate::bridge::list_engine_threads(None, &message.user_id).await
-            {
-                let summaries: Vec<crate::channels::EngineThreadSummary> = threads
-                    .into_iter()
-                    .map(|t| crate::channels::EngineThreadSummary {
-                        id: t.id,
-                        goal: t.goal,
-                        thread_type: t.thread_type,
-                        state: t.state,
-                        step_count: t.step_count,
-                        total_tokens: t.total_tokens,
-                        created_at: t.created_at,
-                        updated_at: t.updated_at,
-                    })
-                    .collect();
-                let _ = self
-                    .channels
-                    .send_status(
-                        &message.channel,
-                        StatusUpdate::EngineThreadList { threads: summaries },
-                        &message.metadata,
-                    )
-                    .await;
-            }
+            });
         }
 
-        // Cleanup
+        // Cleanup — drain in-flight tasks, then shut down.
         tracing::debug!("Agent shutting down...");
+
+        // Close the semaphore to prevent new tasks from starting.
+        semaphore.close();
+
+        // Wait for in-flight message tasks to complete (with timeout).
+        // This ensures spawned tasks finish responding before channels are torn down.
+        let drain_timeout = std::time::Duration::from_secs(10);
+        let drain = async {
+            while let Some(result) = inflight_tasks.join_next().await {
+                if let Err(e) = result
+                    && e.is_panic()
+                {
+                    tracing::error!("In-flight task panicked during shutdown: {e}");
+                }
+            }
+        };
+        if tokio::time::timeout(drain_timeout, drain).await.is_err() {
+            // Log threads that may be left in inconsistent (Processing) state
+            // after abort so operators can identify them for repair on restart.
+            let sessions = agent.session_manager.active_sessions().await;
+            for session in &sessions {
+                if let Ok(sess) = session.try_lock() {
+                    for (tid, thread) in &sess.threads {
+                        if thread.state == ThreadState::Processing {
+                            tracing::warn!(
+                                thread_id = %tid,
+                                session_id = %sess.id,
+                                "Thread in Processing state during forced abort; \
+                                 may need state repair on restart"
+                            );
+                        }
+                    }
+                }
+            }
+            tracing::warn!(
+                remaining_tasks = inflight_tasks.len(),
+                "Timed out waiting for in-flight tasks; aborting remaining"
+            );
+            inflight_tasks.abort_all();
+        }
+
         repair_handle.abort();
         pruning_handle.abort();
         if let Some(handle) = heartbeat_handle {
@@ -1226,8 +1418,8 @@ impl Agent {
         if let Some((cron_handle, _)) = routine_handle {
             cron_handle.abort();
         }
-        self.scheduler.stop_all().await;
-        self.channels.shutdown_all().await?;
+        agent.scheduler.stop_all().await;
+        agent.channels.shutdown_all().await?;
 
         Ok(())
     }
@@ -1323,15 +1515,11 @@ impl Agent {
             return Ok(HandleOutcome::Respond(message.content.clone()));
         }
 
-        // Set message tool context for this turn (current channel and target)
-        // For Signal, use signal_target from metadata (group:ID or phone number),
-        // otherwise fall back to user_id
-        let target = message
-            .routing_target()
-            .unwrap_or_else(|| message.user_id.clone());
-        self.tools()
-            .set_message_tool_context(Some(message.channel.clone()), Some(target))
-            .await;
+        // Channel and routing target for the message tool are conveyed via
+        // JobContext.metadata (set by chat_tool_execution_metadata in the
+        // dispatcher). The per-turn metadata path is authoritative and
+        // thread-safe under concurrent execution — no global mutable state
+        // needed.
 
         // Parse submission type first
         let mut submission = SubmissionParser::parse(&message.content);
